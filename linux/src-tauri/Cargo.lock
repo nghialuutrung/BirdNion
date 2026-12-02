@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "birdnion"
-version = "0.10.66"
+version = "0.10.67"
 dependencies = [
  "base64 0.22.1",
  "boa_engine",
