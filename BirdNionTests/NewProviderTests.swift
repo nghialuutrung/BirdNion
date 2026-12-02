@@ -5878,6 +5878,63 @@ final class NewProviderTests: XCTestCase {
             0, accuracy: 0.0001)
     }
 
+    /// SWE-2.1, SWE-2 Flash and Claude Opus 5.5 carry published rates.
+    /// Opus cache writes (`extra.cache_creation_input_tokens`) are part of
+    /// `prompt_tokens` and bill at the write rate, never on top of input.
+    func testDevinPricingCoversNewModelsAndCacheWrites() throws {
+        XCTAssertEqual(
+            DevinCostScanner.usdCost(
+                model: "swe-2-1-high", promptTokens: 1_000_000,
+                cachedTokens: 1_000_000, completionTokens: 1_000_000),
+            0.05 + 2.5, accuracy: 0.0001)
+        XCTAssertEqual(
+            DevinCostScanner.usdCost(
+                model: "swe-2-1-lightning", promptTokens: 1_000_000,
+                cachedTokens: 0, completionTokens: 0),
+            5, accuracy: 0.0001)
+        XCTAssertEqual(
+            DevinCostScanner.usdCost(
+                model: "swe-2-flash-medium", promptTokens: 1_000_000,
+                cachedTokens: 0, completionTokens: 1_000_000),
+            0.075 + 0.375, accuracy: 0.0001)
+        // 1M prompt = 600k cached + 300k written + 100k plain input.
+        XCTAssertEqual(
+            DevinCostScanner.usdCost(
+                model: "claude-opus-5-5-medium", promptTokens: 1_000_000,
+                cachedTokens: 600_000, completionTokens: 100_000,
+                cacheWriteTokens: 300_000),
+            0.6 * 0.2 + 0.3 * 5 + 0.1 * 4 + 0.1 * 20, accuracy: 0.0001)
+        XCTAssertEqual(
+            DevinCostScanner.usdCost(
+                model: "claude-opus-5-5-high-fast", promptTokens: 1_000_000,
+                cachedTokens: 0, completionTokens: 0),
+            8, accuracy: 0.0001)
+        // A write count larger than the uncached remainder is clamped.
+        XCTAssertEqual(
+            DevinCostScanner.usdCost(
+                model: "claude-opus-5-5-medium", promptTokens: 100,
+                cachedTokens: 80, completionTokens: 0,
+                cacheWriteTokens: 500),
+            (80 * 0.2 + 20 * 5) / 1_000_000, accuracy: 0.0000001)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("devin-opus-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let now = Date()
+        let stamp = ISO8601DateFormatter().string(from: now)
+        let transcript = """
+        {"steps":[{"timestamp":"\(stamp)","model_name":"claude-opus-5-5-medium",
+          "metrics":{"prompt_tokens":1000000,"completion_tokens":0,"cached_tokens":600000,
+                     "extra":{"cache_creation_input_tokens":300000}}}]}
+        """
+        try Data(transcript.utf8).write(to: dir.appendingPathComponent("s.json"))
+        let result = DevinCostScanner.scanTranscripts(root: dir, scanDays: 1, now: now)
+        XCTAssertTrue(result.completed)
+        XCTAssertEqual(result.dailyBuckets.first?.usd ?? -1,
+                       0.6 * 0.2 + 0.3 * 5 + 0.1 * 4, accuracy: 0.0001)
+    }
+
     /// Malformed/legacy transcripts must not abort the scan: the bad file
     /// marks the pass incomplete (never claims LIVE) while valid transcripts
     /// still contribute their days.

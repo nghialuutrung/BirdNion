@@ -54,7 +54,9 @@ enum DevinCostScanner {
     /// Bump when the counting formula changes — same migration rule as the
     /// other scanners (`CostHistoryStore` never shrinks a day on its own).
     /// 2 = first revision carrying per-model USD estimates.
-    static let countingRevision = 2
+    /// 3 = SWE-2.1 / SWE-2 Flash / Claude Opus 5.5 rates + cache-write
+    ///     pricing, so days already stored at $0 for those models re-price.
+    static let countingRevision = 3
     private static let countingRevisionKey = "devinCostCountingRevision"
     private static let cacheTTL: TimeInterval = 300 // 5 minutes
     static let maxTranscriptFileBytes = 64 * 1024 * 1024
@@ -345,34 +347,59 @@ enum DevinCostScanner {
 
     /// Per-token USD rates (per million) keyed by transcript `model_name`
     /// (= Devin's `model_uid`). Source: the `modelCostData` table on
-    /// docs.devin.ai/desktop/models — `TEAMS_TIER_ENTERPRISE_SAAS` carries
-    /// the real API prices that apply once plan quota is exhausted.
-    private static let modelRates: [String: (input: Double, output: Double, cacheRead: Double)] = [
-        "swe-2-max": (0.75, 3.75, 0.075),
-        "swe-2-high": (0.75, 3.75, 0.075),
-        "swe-2-medium": (0.75, 3.75, 0.075),
-        "swe-1-7": (0.5, 2.5, 0.2),
-        "swe-1-7-medium": (0.5, 2.5, 0.2),
-        "swe-1-7-lightning": (2.5, 12.5, 1.0),
-        "swe-1-7-lightning-medium": (2.5, 12.5, 1.0),
-        "swe-1-6": (0.5, 2.5, 0.2),
-        "swe-1-6-fast": (0.5, 2.5, 0.2),
-    ]
+    /// docs.devin.ai/desktop/models — the enterprise tier
+    /// (`TEAMS_TIER_DEVIN_ENTERPRISE`, formerly `TEAMS_TIER_ENTERPRISE_SAAS`)
+    /// carries the real API prices that apply once plan quota is exhausted.
+    /// A `cacheWrite` of 0 means the docs list no separate write price.
+    private static let modelRates: [String: (input: Double, output: Double, cacheRead: Double, cacheWrite: Double)] = {
+        var rates: [String: (input: Double, output: Double, cacheRead: Double, cacheWrite: Double)] = [
+            "swe-2-max": (0.75, 3.75, 0.075, 0),
+            "swe-2-high": (0.75, 3.75, 0.075, 0),
+            "swe-2-medium": (0.75, 3.75, 0.075, 0),
+            "swe-1-7": (0.5, 2.5, 0.2, 0),
+            "swe-1-7-medium": (0.5, 2.5, 0.2, 0),
+            "swe-1-7-lightning": (2.5, 12.5, 1.0, 0),
+            "swe-1-7-lightning-medium": (2.5, 12.5, 1.0, 0),
+            "swe-1-6": (0.5, 2.5, 0.2, 0),
+            "swe-1-6-fast": (0.5, 2.5, 0.2, 0),
+            "swe-2-flash-medium": (0.075, 0.375, 0.0075, 0.09375),
+            "swe-2-flash-high": (0.075, 0.375, 0.0075, 0.09375),
+            "swe-2-flash-max": (0.075, 0.375, 0.0075, 0.09375),
+        ]
+        // Effort variants share one price; `-lightning` / `-fast` are the
+        // priority-speed tiers billed at a multiple of the base rate.
+        for effort in ["", "-low", "-medium", "-high", "-xhigh", "-max"] {
+            rates["swe-2-1\(effort)"] = (0.5, 2.5, 0.05, 0)
+            let lightning = effort.isEmpty ? "-lightning" : "\(effort)-lightning"
+            rates["swe-2-1\(lightning)"] = (5, 25, 0.5, 0)
+        }
+        for effort in ["-low", "-medium", "-high", "-xhigh", "-max"] {
+            rates["claude-opus-5-5\(effort)"] = (4, 20, 0.2, 5)
+            rates["claude-opus-5-5\(effort)-fast"] = (8, 40, 0.4, 10)
+        }
+        return rates
+    }()
 
-    /// USD for one step: uncached prompt × input rate + cached prompt ×
-    /// cache-read rate + completion × output rate. `cached_tokens` is a
-    /// subset of `prompt_tokens` (verified against `final_metrics`), so
-    /// uncached = prompt − cached.
+    /// USD for one step. `cached_tokens` and the cache-write count are both
+    /// subsets of `prompt_tokens` (verified on real transcripts:
+    /// cached + write ≤ prompt on every step), so the plain input is
+    /// prompt − cached − write. Cache writes fall back to the input rate
+    /// for models whose docs list no separate write price.
     static func usdCost(
         model: String,
         promptTokens: Int,
         cachedTokens: Int,
-        completionTokens: Int
+        completionTokens: Int,
+        cacheWriteTokens: Int = 0
     ) -> Double {
         guard let rates = modelRates[model] else { return 0 }
-        let uncached = max(0, promptTokens - cachedTokens)
+        let cached = max(0, cachedTokens)
+        let written = max(0, min(cacheWriteTokens, promptTokens - cached))
+        let uncached = max(0, promptTokens - cached - written)
+        let writeRate = rates.cacheWrite > 0 ? rates.cacheWrite : rates.input
         return (Double(uncached) * rates.input
-                + Double(cachedTokens) * rates.cacheRead
+                + Double(cached) * rates.cacheRead
+                + Double(written) * writeRate
                 + Double(completionTokens) * rates.output) / 1_000_000
     }
 
@@ -574,6 +601,9 @@ enum DevinCostScanner {
             let prompt = intValue(metrics["prompt_tokens"])
             let completion = intValue(metrics["completion_tokens"])
             let cached = min(intValue(metrics["cached_tokens"]), prompt)
+            // Anthropic models report cache writes under `extra`.
+            let cacheWrite = intValue(
+                (metrics["extra"] as? [String: Any])?["cache_creation_input_tokens"])
             guard let tokens = checkedAdd(prompt, completion) else {
                 completed = false
                 continue
@@ -588,7 +618,8 @@ enum DevinCostScanner {
                 (step["model_name"] as? String) ?? agentModel ?? "devin")
             let usd = self.usdCost(
                 model: model, promptTokens: prompt,
-                cachedTokens: cached, completionTokens: completion)
+                cachedTokens: cached, completionTokens: completion,
+                cacheWriteTokens: cacheWrite)
             guard usd.isFinite else {
                 completed = false
                 continue
