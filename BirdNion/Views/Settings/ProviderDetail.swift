@@ -645,6 +645,9 @@ extension ProvidersPane {
                 settingsSection(idx)
                     .id(ProviderRemediationTarget.setupSource)
                 menuBarDisplaySection(for: rows[idx].id)
+                if rows[idx].id == "claude" {
+                    ClaudeAccountSwitchCard()
+                }
                 if rows[idx].id == "codex" {
                     CodexAccountsCard()
                     CodexAutoPrimeCard()

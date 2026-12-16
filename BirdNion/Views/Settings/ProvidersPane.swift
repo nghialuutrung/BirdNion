@@ -1184,6 +1184,34 @@ struct CodexAccountsCard: View {
 
 // MARK: - Codex auto-prime card
 
+/// Opt-in for `claude -p --resume/--continue` to carry on a session another
+/// Claude Code account started. The state is the flag file the shell wrapper
+/// reads, so the toggle always shows what the next launch will do.
+struct ClaudeAccountSwitchCard: View {
+    @EnvironmentObject var settings: SettingsStore
+    @State private var allowed = ClaudeCLIAccountStore.isAccountSwitchAllowed()
+
+    private var lang: String { settings.appLanguage }
+
+    var body: some View {
+        SettingsCard(header: L10n.t("settings.claude.accountSwitch.title", lang)) {
+            SettingsLabeledRow(
+                title: L10n.t("settings.claude.accountSwitch.toggle", lang),
+                subtitle: L10n.t("settings.claude.accountSwitch.subtitle", lang)
+            ) {
+                Toggle("", isOn: Binding(
+                    get: { allowed },
+                    set: { next in
+                        try? ClaudeCLIAccountStore.setAccountSwitchAllowed(next)
+                        allowed = ClaudeCLIAccountStore.isAccountSwitchAllowed()
+                    }))
+                    .labelsHidden()
+                    .toggleStyle(.instrumentSwitch)
+            }
+        }
+    }
+}
+
 /// Opt-in schedule that auto-activates the Codex 5h rate-limit window (via a
 /// trivial `codex exec` request) at a fixed time each day, so the reset cycle
 /// aligns with the user's working hours. The actual decision/execution lives

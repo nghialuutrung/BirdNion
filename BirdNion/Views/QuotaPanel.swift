@@ -2461,10 +2461,15 @@ final class ClaudeAccountMenuModel: ObservableObject {
         showTerminalPrompt = false
     }
 
+    /// Accounts made by `addAccount()` whose first login is still pending.
+    /// Only these may be discarded when that login does not work out.
+    private var newAccountIDs: Set<String> = []
+
     func addAccount() {
         message = nil
         do {
             let id = try ClaudeCLIAccountStore.createManagedAccount()
+            newAccountIDs.insert(id)
             reload()
             startLogin(id)
         } catch {
@@ -2473,8 +2478,9 @@ final class ClaudeAccountMenuModel: ObservableObject {
     }
 
     /// Opens Terminal on `claude auth login`, then polls `claude auth status`
-    /// for up to 5 minutes. A login that never completes, or lands on an
-    /// account already listed, removes the empty account again.
+    /// for up to 5 minutes. For a newly added account, a login that never
+    /// completes, or lands on an account already listed, removes the empty
+    /// account again. Logging an existing account in again never removes it.
     func startLogin(_ id: String) {
         message = nil
         do {
@@ -2495,12 +2501,17 @@ final class ClaudeAccountMenuModel: ObservableObject {
             }
             guard waitingLoginID == id else { return }
             waitingLoginID = nil
-            if !loggedIn {
-                await discardIfEmpty(id)
-            } else if id != ClaudeCLIAccountStore.systemID, isDuplicate(id) {
-                try? await ClaudeCLIAccountStore.removeManagedAccount(id)
+            let duplicate = loggedIn && id != ClaudeCLIAccountStore.systemID && isDuplicate(id)
+            switch ClaudeCLIAccountStore.loginOutcome(
+                isNewAccount: newAccountIDs.remove(id) != nil, loggedIn: loggedIn, isDuplicate: duplicate)
+            {
+            case .discardEmpty:
+                await discardNewAccount(id)
+            case .discardDuplicate:
+                await discardNewAccount(id)
                 message = .duplicate
-                reload()
+            case .keep:
+                if duplicate { message = .duplicate }
             }
         }
     }
@@ -2508,12 +2519,21 @@ final class ClaudeAccountMenuModel: ObservableObject {
     func cancelLogin() {
         guard let id = waitingLoginID else { return }
         waitingLoginID = nil
-        Task { await discardIfEmpty(id) }
+        let loggedIn = accounts.first(where: { $0.id == id })?.loggedIn == true
+        guard ClaudeCLIAccountStore.loginOutcome(
+            isNewAccount: newAccountIDs.remove(id) != nil, loggedIn: loggedIn, isDuplicate: false) == .discardEmpty
+        else { return }
+        Task { await discardNewAccount(id) }
     }
 
-    private func discardIfEmpty(_ id: String) async {
-        guard accounts.first(where: { $0.id == id })?.loggedIn != true else { return }
-        try? await ClaudeCLIAccountStore.removeManagedAccount(id)
+    /// Deletes an account created for a login that did not work out. It never
+    /// ran a session, so there is no history to archive.
+    private func discardNewAccount(_ id: String) async {
+        do {
+            try await ClaudeCLIAccountStore.removeManagedAccount(id, preserveHistory: false)
+        } catch {
+            message = .failure(error.localizedDescription)
+        }
         reload()
     }
 
