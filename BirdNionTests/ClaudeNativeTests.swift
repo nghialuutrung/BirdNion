@@ -1398,6 +1398,53 @@ final class ClaudeNativeTests: XCTestCase {
         XCTAssertTrue(text(".config/fish/conf.d/birdnion-claude.fish")?.contains("function claude") == true)
     }
 
+    /// Runs the wrapper in `shell` against a stub `claude` that echoes its
+    /// arguments, with an optional account-switch flag file in a temp HOME.
+    private func runWrapper(_ shell: String, allowSwitch: Bool, args: String) throws -> String {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("birdnion-wrap-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: home) }
+        let config = home.appendingPathComponent(".config/birdnion")
+        try fm.createDirectory(at: config, withIntermediateDirectories: true)
+        try "".write(to: config.appendingPathComponent("claude-active-dir"), atomically: true, encoding: .utf8)
+        if allowSwitch {
+            try "".write(to: config.appendingPathComponent("claude-allow-account-switch"),
+                         atomically: true, encoding: .utf8)
+        }
+        let bin = home.appendingPathComponent("bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        let stub = bin.appendingPathComponent("claude")
+        try "#!/bin/sh\necho \"$*\"\n".write(to: stub, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: shell)
+        process.arguments = (shell.hasSuffix("zsh") ? ["-f"] : []) + ["-c", ClaudeCLIAccountStore.shellSnippet + "\nclaude " + args]
+        process.environment = ["HOME": home.path, "PATH": bin.path + ":/usr/bin:/bin"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        process.waitUntilExit()
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func testWrapperAddsAccountSwitchOnlyToAllowedPrintResumes() throws {
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            XCTAssertEqual(try runWrapper(shell, allowSwitch: true, args: "-p --resume abc 'hi there'"),
+                           "--allow-account-switch -p --resume abc hi there", shell)
+            XCTAssertEqual(try runWrapper(shell, allowSwitch: true, args: "--print -c ok"),
+                           "--allow-account-switch --print -c ok", shell)
+            // Interactive resume: Claude Code asks for itself.
+            XCTAssertEqual(try runWrapper(shell, allowSwitch: true, args: "--resume abc"), "--resume abc", shell)
+            // Print run that starts a new session.
+            XCTAssertEqual(try runWrapper(shell, allowSwitch: true, args: "-p hi"), "-p hi", shell)
+            // Off by default.
+            XCTAssertEqual(try runWrapper(shell, allowSwitch: false, args: "-p --resume abc hi"),
+                           "-p --resume abc hi", shell)
+        }
+    }
+
     func testShellWrapperUpgradeIgnoresFilesWithoutTheBlock() throws {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("birdnion-zshrc-\(UUID().uuidString)")

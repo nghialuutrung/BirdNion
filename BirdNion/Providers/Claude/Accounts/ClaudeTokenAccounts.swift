@@ -584,18 +584,50 @@ enum ClaudeCLIAccountStore {
     static let shellRCMarker = "# >>> BirdNion Claude account >>>"
     static let shellRCEndMarker = "# <<< BirdNion Claude account <<<"
 
+    /// Present while the user lets a non-interactive resume (`claude -p` with
+    /// `--resume`/`--continue`) carry on a session another account started.
+    /// The shell wrapper reads it on every launch.
+    static func allowAccountSwitchFileURL() -> URL {
+        baseURL().appendingPathComponent("claude-allow-account-switch")
+    }
+
+    static func isAccountSwitchAllowed() -> Bool {
+        FileManager.default.fileExists(atPath: allowAccountSwitchFileURL().path)
+    }
+
+    static func setAccountSwitchAllowed(_ allowed: Bool) throws {
+        let url = allowAccountSwitchFileURL()
+        if allowed {
+            try FileManager.default.createDirectory(at: baseURL(), withIntermediateDirectories: true)
+            try Data().write(to: url, options: .atomic)
+        } else if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
     /// zsh/bash function that points every new `claude` launch at the account
     /// selected in BirdNion. It only sets the variable for that one command,
     /// so the shell's own environment is never changed. With the system
     /// account selected it clears `CLAUDE_CONFIG_DIR`, so a value the terminal
     /// host exports (Orca sets its own Claude profile per pane) cannot win
-    /// over BirdNion's choice.
+    /// over BirdNion's choice. When the user allows it, a `--print` run that
+    /// resumes or continues a session gets `--allow-account-switch`, the only
+    /// mode where Claude Code accepts that flag.
     static var shellSnippet: String {
         """
         \(shellRCMarker)
         claude() {
-          local d; d="$(cat "$HOME/.config/birdnion/claude-active-dir" 2>/dev/null)"
-          if [ -n "$d" ]; then CLAUDE_CONFIG_DIR="$d" command claude "$@"; else env -u CLAUDE_CONFIG_DIR claude "$@"; fi
+          local d s="" p="" r="" a; d="$(cat "$HOME/.config/birdnion/claude-active-dir" 2>/dev/null)"
+          if [ -e "$HOME/.config/birdnion/claude-allow-account-switch" ]; then
+            for a in "$@"; do
+              case "$a" in
+                -p|--print) p=1 ;;
+                -r|-c|--resume|--resume=*|--continue) r=1 ;;
+              esac
+            done
+            if [ -n "$p" ] && [ -n "$r" ]; then s=--allow-account-switch; fi
+          fi
+          if [ -n "$d" ]; then CLAUDE_CONFIG_DIR="$d" command claude ${s:+"$s"} "$@"; else env -u CLAUDE_CONFIG_DIR claude ${s:+"$s"} "$@"; fi
         }
         \(shellRCEndMarker)
         """
@@ -607,10 +639,25 @@ enum ClaudeCLIAccountStore {
         \(shellRCMarker)
         function claude --description 'Claude Code on the account selected in BirdNion'
             set -l d (cat "$HOME/.config/birdnion/claude-active-dir" 2>/dev/null)
+            set -l s
+            if test -e "$HOME/.config/birdnion/claude-allow-account-switch"
+                set -l p
+                set -l r
+                for a in $argv
+                    if contains -- $a -p --print
+                        set p 1
+                    else if contains -- $a -r -c --resume --continue; or string match -q -- '--resume=*' $a
+                        set r 1
+                    end
+                end
+                if test -n "$p"; and test -n "$r"
+                    set s --allow-account-switch
+                end
+            end
             if test -n "$d"
-                env CLAUDE_CONFIG_DIR="$d" claude $argv
+                env CLAUDE_CONFIG_DIR="$d" claude $s $argv
             else
-                env -u CLAUDE_CONFIG_DIR claude $argv
+                env -u CLAUDE_CONFIG_DIR claude $s $argv
             end
         end
         \(shellRCEndMarker)
