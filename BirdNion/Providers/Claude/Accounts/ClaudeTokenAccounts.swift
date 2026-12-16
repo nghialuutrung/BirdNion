@@ -367,18 +367,78 @@ enum ClaudeCLIAccountStore {
     }
 
     /// Logs the account out in Claude Code (revokes its token and drops its
-    /// Keychain item), then deletes its config dir. Falls back to the system
-    /// login when the removed account was active.
-    static func removeManagedAccount(_ id: String) async throws {
+    /// Keychain item), then takes its config dir away. With `preserveHistory`
+    /// the dir is moved into the archive, so its sessions stay readable;
+    /// without it (an account that never finished its first login) the dir
+    /// is deleted. Falls back to the system login when the removed account
+    /// was active. A failed move or delete throws and keeps the account
+    /// listed, so nothing is left behind as an unlisted dir.
+    static func removeManagedAccount(_ id: String, preserveHistory: Bool = true) async throws {
         guard id != systemID, let dir = configDir(for: id) else { return }
         if let binary = ClaudeCLIResolver.resolvedBinaryPath() {
             _ = try? await ClaudeCLISession.runDirectProcess(
                 binary: binary, arguments: ["auth", "logout"], timeout: 15,
                 environment: ClaudeCLISession.launchEnvironment(configDir: dir))
         }
-        if activeID() == id { try setActive(systemID) }
-        try? FileManager.default.removeItem(atPath: dir)
+        // Read the stored selection, not `activeID()`: that one already falls
+        // back to the system login once the dir is gone. Switch away before
+        // the dir moves, so the shell wrapper never launches into a dir that
+        // no longer exists; switch back if the move fails.
+        let wasActive = UserDefaults.standard.string(forKey: activeKey) == id
+        if wasActive { try setActive(systemID) }
+        do {
+            if FileManager.default.fileExists(atPath: dir) {
+                if preserveHistory {
+                    try archiveConfigDir(URL(fileURLWithPath: dir, isDirectory: true), id: id)
+                } else {
+                    try FileManager.default.removeItem(atPath: dir)
+                }
+            }
+        } catch {
+            if wasActive { try? setActive(id) }
+            throw error
+        }
         try saveManaged(allAccounts().filter { !$0.isSystem && $0.id != id })
+    }
+
+    /// Removed accounts' config dirs, kept for their session history.
+    static func archiveDirURL() -> URL {
+        baseURL().appendingPathComponent("claude-accounts-archive", isDirectory: true)
+    }
+
+    /// Moves `dir` to `<archiveRoot>/<id>-<UTC timestamp>` and returns the
+    /// new location. A rename on the same volume, so it is all-or-nothing.
+    @discardableResult
+    static func archiveConfigDir(_ dir: URL, id: String, now: Date = Date(),
+                                 archiveRoot: URL = archiveDirURL()) throws -> URL {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+        try FileManager.default.createDirectory(at: archiveRoot, withIntermediateDirectories: true)
+        let destination = archiveRoot.appendingPathComponent(
+            "\(id)-\(formatter.string(from: now))", isDirectory: true)
+        try FileManager.default.moveItem(at: dir, to: destination)
+        return destination
+    }
+
+    /// What to do with an account once its Terminal login stops waiting.
+    enum LoginOutcome: Equatable {
+        case keep
+        /// The new account never logged in: drop its empty dir.
+        case discardEmpty
+        /// The new account logged in as one already listed.
+        case discardDuplicate
+    }
+
+    /// Only an account created for this login may be discarded. Logging an
+    /// existing account in again never removes it, whether the login was
+    /// cancelled, timed out, or landed on another listed account, because
+    /// its dir holds that account's session history.
+    static func loginOutcome(isNewAccount: Bool, loggedIn: Bool, isDuplicate: Bool) -> LoginOutcome {
+        guard isNewAccount else { return .keep }
+        if !loggedIn { return .discardEmpty }
+        return isDuplicate ? .discardDuplicate : .keep
     }
 
     /// Settings, hooks, plugins, skills… stay shared with `~/.claude` through
@@ -459,8 +519,18 @@ enum ClaudeCLIAccountStore {
             updated.append(account)
         }
         if let system = updated.first(where: \.isSystem) { cachedSystemAccount = system }
-        try? saveManaged(updated)
-        return updated
+        // The status checks above can take seconds per account; an account
+        // removed or added meanwhile must not be undone by this older list.
+        let merged = mergeIdentities(updated, into: allAccounts())
+        try? saveManaged(merged)
+        return merged
+    }
+
+    /// The accounts of `current`, each taking the identity `refreshed` holds
+    /// for the same id.
+    static func mergeIdentities(_ refreshed: [ClaudeCLIAccount],
+                                into current: [ClaudeCLIAccount]) -> [ClaudeCLIAccount] {
+        current.map { account in refreshed.first { $0.id == account.id } ?? account }
     }
 
     private static func authStatus(binary: String, configDir: String?) async -> AuthStatus? {

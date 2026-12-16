@@ -1089,6 +1089,68 @@ final class ClaudeNativeTests: XCTestCase {
         XCTAssertNil(ClaudeCLIAccountStore.systemConfigIdentity(home: empty))
     }
 
+    // MARK: - Account removal keeps history
+
+    func testReloginOfAnExistingAccountNeverDiscardsIt() {
+        // Cancelled or timed out.
+        XCTAssertEqual(ClaudeCLIAccountStore.loginOutcome(isNewAccount: false, loggedIn: false, isDuplicate: false), .keep)
+        // Logged in as an account that is also listed elsewhere.
+        XCTAssertEqual(ClaudeCLIAccountStore.loginOutcome(isNewAccount: false, loggedIn: true, isDuplicate: true), .keep)
+        XCTAssertEqual(ClaudeCLIAccountStore.loginOutcome(isNewAccount: false, loggedIn: true, isDuplicate: false), .keep)
+    }
+
+    func testNewAccountIsDiscardedOnlyWhenItsLoginFailsOrDuplicates() {
+        XCTAssertEqual(ClaudeCLIAccountStore.loginOutcome(isNewAccount: true, loggedIn: false, isDuplicate: false),
+                       .discardEmpty)
+        XCTAssertEqual(ClaudeCLIAccountStore.loginOutcome(isNewAccount: true, loggedIn: true, isDuplicate: true),
+                       .discardDuplicate)
+        XCTAssertEqual(ClaudeCLIAccountStore.loginOutcome(isNewAccount: true, loggedIn: true, isDuplicate: false),
+                       .keep)
+    }
+
+    func testIdentityRefreshKeepsAccountsChangedWhileItRan() {
+        func account(_ id: String, _ email: String?, loggedIn: Bool) -> ClaudeCLIAccount {
+            ClaudeCLIAccount(id: id, email: email, orgName: nil, subscriptionType: nil, loggedIn: loggedIn)
+        }
+        // The refresh started with a and b; b was removed and c added meanwhile.
+        let refreshed = [account("a", "a@example.com", loggedIn: true), account("b", nil, loggedIn: false)]
+        let current = [account("a", nil, loggedIn: false), account("c", nil, loggedIn: false)]
+
+        let merged = ClaudeCLIAccountStore.mergeIdentities(refreshed, into: current)
+
+        XCTAssertEqual(merged.map(\.id), ["a", "c"])
+        XCTAssertEqual(merged.first?.email, "a@example.com")
+        XCTAssertEqual(merged.first?.loggedIn, true)
+    }
+
+    func testArchivingAnAccountDirMovesItWithItsSessions() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("birdnion-archive-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let dir = base.appendingPathComponent("accounts/acct-1", isDirectory: true)
+        let session = dir.appendingPathComponent("projects/-Users-dev-app/s1.jsonl")
+        try fm.createDirectory(at: session.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "{\"type\":\"user\"}\n".write(to: session, atomically: true, encoding: .utf8)
+
+        let moved = try ClaudeCLIAccountStore.archiveConfigDir(
+            dir, id: "acct-1", now: Date(timeIntervalSince1970: 0),
+            archiveRoot: base.appendingPathComponent("archive", isDirectory: true))
+
+        XCTAssertFalse(fm.fileExists(atPath: dir.path))
+        XCTAssertEqual(moved.lastPathComponent, "acct-1-19700101T000000Z")
+        XCTAssertEqual(
+            try String(contentsOf: moved.appendingPathComponent("projects/-Users-dev-app/s1.jsonl"), encoding: .utf8),
+            "{\"type\":\"user\"}\n")
+    }
+
+    func testArchivingFailsLoudlyWhenTheDirCannotMove() {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("birdnion-archive-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        XCTAssertThrowsError(try ClaudeCLIAccountStore.archiveConfigDir(
+            base.appendingPathComponent("missing"), id: "x",
+            archiveRoot: base.appendingPathComponent("archive")))
+    }
+
     // MARK: - Claude cost roots
 
     func testInheritedConfigDirAddsToEveryAccountRootInsteadOfReplacingThem() throws {
