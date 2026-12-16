@@ -382,8 +382,16 @@ enum ClaudeCostScanner {
           + orcaDirs.map { $0.appendingPathComponent("home/projects", isDirectory: true) }
         // The env dir is usually one of the managed ones; scan each dir once,
         // comparing real paths so a symlinked spelling is not counted twice.
+        // A root that is itself a symlink (a managed account's projects/ links
+        // to ~/.claude/projects) is scanned through its real path, because
+        // the directory enumerator lists nothing under a symlinked root.
         var seen = Set<String>()
-        return roots.filter { seen.insert(canonicalPath($0)).inserted }
+        return roots.compactMap { root in
+            let real = canonicalPath(root)
+            guard seen.insert(real).inserted else { return nil }
+            let isLink = (try? FileManager.default.destinationOfSymbolicLink(atPath: root.path)) != nil
+            return isLink ? URL(fileURLWithPath: real, isDirectory: true) : root
+        }
     }
 
     /// Real path of `url`, resolving symlinks through its nearest existing

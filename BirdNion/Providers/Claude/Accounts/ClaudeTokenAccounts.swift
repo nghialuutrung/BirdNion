@@ -442,17 +442,27 @@ enum ClaudeCLIAccountStore {
     }
 
     /// Settings, hooks, plugins, skills… stay shared with `~/.claude` through
-    /// symlinks (only the login, history and `.claude.json` are per account),
-    /// so switching accounts never looks like a fresh Claude Code install.
+    /// symlinks (only the login and `.claude.json` are per account), so
+    /// switching accounts never looks like a fresh Claude Code install.
     /// Idempotent: existing entries in the account dir are left alone.
     static let sharedConfigItems = [
         "settings.json", "CLAUDE.md", "agents", "commands", "skills", "plugins",
         "hooks", "output-styles", "keybindings.json", "statusline.sh",
     ]
 
-    static func linkSharedConfig(into dir: String) {
+    /// Session history every account reads and writes in `~/.claude`, so a
+    /// switch never hides a session and removing an account never takes its
+    /// history along. Claude Code itself still asks before one account
+    /// continues a session that another account started.
+    static let sharedHistoryItems = ["projects", "file-history", "history.jsonl"]
+
+    static func linkSharedConfig(
+        into dir: String,
+        sharedRoot: URL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude")
+    ) {
         let fm = FileManager.default
-        let source = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude")
+        let source = sharedRoot
+        linkSharedHistory(into: URL(fileURLWithPath: dir, isDirectory: true), sharedRoot: sharedRoot)
         for item in sharedConfigItems {
             let target = source.appendingPathComponent(item)
             let link = URL(fileURLWithPath: dir).appendingPathComponent(item)
@@ -704,5 +714,190 @@ enum ClaudeCLIAccountStore {
 
     private static func shellQuoted(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+// MARK: - Shared session history
+
+extension ClaudeCLIAccountStore {
+    /// Points each `sharedHistoryItems` entry of the account dir at
+    /// `sharedRoot`. History the account already holds is merged into
+    /// `sharedRoot` first and only then replaced by the link, so nothing is
+    /// dropped. An item that cannot be merged completely stays as it is and
+    /// is retried on the next refresh. Runs one at a time: refreshes can
+    /// overlap, and two merges of the same item would copy its lines twice.
+    static func linkSharedHistory(into dir: URL, sharedRoot: URL) {
+        historyLinkLock.lock()
+        defer { historyLinkLock.unlock() }
+        let fm = FileManager.default
+        let tag = String(dir.lastPathComponent.prefix(8))
+        for item in sharedHistoryItems {
+            let link = dir.appendingPathComponent(item)
+            let target = sharedRoot.appendingPathComponent(item)
+            if (try? fm.destinationOfSymbolicLink(atPath: link.path)) != nil { continue }
+            // Merging a tree into itself, or into a place inside it, would
+            // treat every file as its own duplicate and delete it.
+            guard !pathsOverlap(link, target) else { continue }
+            let isFile = item.hasSuffix(".jsonl")
+            do {
+                try ensureSharedHistoryItem(at: target, isFile: isFile)
+                if itemExists(link) || (isFile && itemExists(stagingURL(for: link))) {
+                    let merged = isFile
+                        ? try appendJSONLines(of: link, to: target)
+                        : try mergeHistoryDirectory(link, into: target, tag: tag)
+                    guard merged else { continue }
+                }
+                try fm.createSymbolicLink(at: link, withDestinationURL: target)
+            } catch {
+                continue
+            }
+        }
+    }
+
+    private static func ensureSharedHistoryItem(at url: URL, isFile: Bool) throws {
+        let fm = FileManager.default
+        guard !itemExists(url) else { return }
+        if isFile {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            else { throw CocoaError(.fileWriteUnknown) }
+        } else {
+            try fm.createDirectory(at: url, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+        }
+    }
+
+    /// Moves every entry of `source` into `destination`. Sub-dirs merge
+    /// recursively; identical files are dropped; a JSONL file present on both
+    /// sides is appended, because a running session may have written its
+    /// newest lines to the old path while the merge ran; any other clash is
+    /// kept beside the original under a `.birdnion-<tag>` name. Returns true
+    /// once `source` is empty and removed.
+    static func mergeHistoryDirectory(_ source: URL, into destination: URL, tag: String) throws -> Bool {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        for name in try fm.contentsOfDirectory(atPath: source.path) {
+            let from = source.appendingPathComponent(name)
+            let to = destination.appendingPathComponent(name)
+            if name == ".DS_Store" {
+                try fm.removeItem(at: from)
+            } else if name.hasPrefix("."), name.hasSuffix(stagingSuffix) {
+                // Left by an interrupted append: finish it into its original name.
+                let original = String(name.dropFirst().dropLast(stagingSuffix.count))
+                try appendFileContents(of: from, to: destination.appendingPathComponent(original))
+            } else if isRealDirectory(from), isRealDirectory(to) {
+                _ = try mergeHistoryDirectory(from, into: to, tag: tag)
+            } else if !itemExists(to) {
+                try fm.moveItem(at: from, to: to)
+            } else if isRealDirectory(from) || isRealDirectory(to) {
+                try moveAside(from, in: destination, tag: tag)
+            } else if fm.contentsEqual(atPath: from.path, andPath: to.path) {
+                try fm.removeItem(at: from)
+            } else if name.hasSuffix(".jsonl") {
+                _ = try appendJSONLines(of: from, to: to)
+            } else {
+                try moveAside(from, in: destination, tag: tag)
+            }
+        }
+        // rmdir, not a recursive delete: it fails while a session has just
+        // written a new file here, and the next refresh merges that file.
+        return Darwin.rmdir(source.path) == 0
+    }
+
+    private static let historyLinkLock = NSLock()
+    private static let stagingSuffix = ".birdnion-merging"
+
+    private static func stagingURL(for file: URL) -> URL {
+        file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent)\(stagingSuffix)")
+    }
+
+    /// Appends the lines of `source` to `destination` and removes `source`.
+    /// `source` is renamed first, so a session that writes to it by path
+    /// starts a new file the next refresh picks up, instead of adding lines
+    /// that the removal would drop. A staged file left by an interrupted run
+    /// is finished first.
+    @discardableResult
+    private static func appendJSONLines(of source: URL, to destination: URL) throws -> Bool {
+        let staged = stagingURL(for: source)
+        if itemExists(staged) { try appendFileContents(of: staged, to: destination) }
+        if itemExists(source) {
+            try FileManager.default.moveItem(at: source, to: staged)
+            try appendFileContents(of: staged, to: destination)
+        }
+        return true
+    }
+
+    /// One `O_APPEND` write of the whole file, so lines a running session
+    /// appends to `destination` at the same time are never overwritten.
+    private static func appendFileContents(of file: URL, to destination: URL) throws {
+        var data = try Data(contentsOf: file)
+        if !data.isEmpty {
+            let newline = UInt8(ascii: "\n")
+            if data.last != newline { data.append(newline) }
+            let fd = Darwin.open(destination.path, O_RDWR | O_APPEND | O_CREAT, 0o600)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { Darwin.close(fd) }
+            var last: UInt8 = newline
+            let size = lseek(fd, 0, SEEK_END)
+            if size > 0, pread(fd, &last, 1, size - 1) == 1, last != newline {
+                data.insert(newline, at: 0)
+            }
+            try data.withUnsafeBytes { raw in
+                var offset = 0
+                while offset < raw.count {
+                    let written = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    offset += written
+                }
+            }
+        }
+        try FileManager.default.removeItem(at: file)
+    }
+
+    /// True when `a` and `b` are the same place, or one lies inside the other,
+    /// once symlinks are resolved.
+    static func pathsOverlap(_ a: URL, _ b: URL) -> Bool {
+        let first = resolvedPath(a), second = resolvedPath(b)
+        return first == second || first.hasPrefix(second + "/") || second.hasPrefix(first + "/")
+    }
+
+    /// Real path of `url`, resolving symlinks through its nearest existing
+    /// ancestor, since the item itself may not exist yet.
+    private static func resolvedPath(_ url: URL) -> String {
+        var existing = url.standardizedFileURL
+        var tail: [String] = []
+        while !itemExists(existing), existing.path != "/" {
+            tail.insert(existing.lastPathComponent, at: 0)
+            existing.deleteLastPathComponent()
+        }
+        let real = realpath(existing.path, nil).map { pointer -> String in
+            defer { free(pointer) }
+            return String(cString: pointer)
+        } ?? existing.path
+        return tail.reduce(real) { ($0 as NSString).appendingPathComponent($1) }
+    }
+
+    /// Moves a clashing entry next to the original as `<stem>.birdnion-<tag>[.ext]`.
+    /// Leaves it in place when that name is taken too, so the merge retries.
+    private static func moveAside(_ item: URL, in destination: URL, tag: String) throws {
+        let name = item.lastPathComponent
+        let ext = item.pathExtension
+        let stem = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
+        let renamed = destination.appendingPathComponent(
+            ext.isEmpty ? "\(stem).birdnion-\(tag)" : "\(stem).birdnion-\(tag).\(ext)")
+        guard !itemExists(renamed) else { return }
+        try FileManager.default.moveItem(at: item, to: renamed)
+    }
+
+    /// True for anything at `url`, a dangling symlink included.
+    private static func itemExists(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
+    }
+
+    private static func isRealDirectory(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
     }
 }

@@ -1151,6 +1151,165 @@ final class ClaudeNativeTests: XCTestCase {
             archiveRoot: base.appendingPathComponent("archive")))
     }
 
+    // MARK: - Shared session history
+
+    private func write(_ text: String, _ url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private func read(_ url: URL) -> String? { try? String(contentsOf: url, encoding: .utf8) }
+
+    func testAccountHistoryIsMergedIntoTheSharedRootThenLinked() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("birdnion-history-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let shared = base.appendingPathComponent("home/.claude", isDirectory: true)
+        let account = base.appendingPathComponent("claude-accounts/abcdef12-0000", isDirectory: true)
+        let project = "projects/-Users-dev-app"
+
+        try write("{\"n\":1}\n", shared.appendingPathComponent("\(project)/same.jsonl"))
+        try write("{\"n\":1}\n", shared.appendingPathComponent("\(project)/split.jsonl"))
+        try write("shared memory\n", shared.appendingPathComponent("\(project)/memory/MEMORY.md"))
+        try write("{\"p\":\"shared\"}\n", shared.appendingPathComponent("history.jsonl"))
+
+        try write("{\"n\":9}\n", account.appendingPathComponent("\(project)/only-here.jsonl"))
+        try write("{\"n\":1}\n", account.appendingPathComponent("\(project)/same.jsonl"))
+        try write("{\"n\":2}\n", account.appendingPathComponent("\(project)/split.jsonl"))
+        try write("account memory\n", account.appendingPathComponent("\(project)/memory/MEMORY.md"))
+        try write("{\"p\":\"account\"}", account.appendingPathComponent("history.jsonl"))
+
+        ClaudeCLIAccountStore.linkSharedHistory(into: account, sharedRoot: shared)
+
+        for item in ClaudeCLIAccountStore.sharedHistoryItems {
+            XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: account.appendingPathComponent(item).path),
+                           shared.appendingPathComponent(item).path, item)
+        }
+        let merged = shared.appendingPathComponent(project)
+        XCTAssertEqual(read(merged.appendingPathComponent("only-here.jsonl")), "{\"n\":9}\n")
+        XCTAssertEqual(read(merged.appendingPathComponent("same.jsonl")), "{\"n\":1}\n")
+        XCTAssertEqual(read(merged.appendingPathComponent("split.jsonl")), "{\"n\":1}\n{\"n\":2}\n")
+        XCTAssertEqual(read(merged.appendingPathComponent("memory/MEMORY.md")), "shared memory\n")
+        XCTAssertEqual(read(merged.appendingPathComponent("memory/MEMORY.birdnion-abcdef12.md")), "account memory\n")
+        XCTAssertEqual(read(shared.appendingPathComponent("history.jsonl")),
+                       "{\"p\":\"shared\"}\n{\"p\":\"account\"}\n")
+        XCTAssertTrue(fm.fileExists(atPath: shared.appendingPathComponent("file-history").path))
+
+        // Already linked: a second pass changes nothing.
+        ClaudeCLIAccountStore.linkSharedHistory(into: account, sharedRoot: shared)
+        XCTAssertEqual(read(shared.appendingPathComponent("history.jsonl")),
+                       "{\"p\":\"shared\"}\n{\"p\":\"account\"}\n")
+    }
+
+    func testNewAccountLinksHistoryEvenBeforeTheSharedRootHasAny() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("birdnion-history-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let shared = base.appendingPathComponent("home/.claude", isDirectory: true)
+        let account = base.appendingPathComponent("claude-accounts/new", isDirectory: true)
+        try fm.createDirectory(at: account, withIntermediateDirectories: true)
+
+        ClaudeCLIAccountStore.linkSharedHistory(into: account, sharedRoot: shared)
+
+        // A session written through the account dir lands in the shared root.
+        try write("{}\n", account.appendingPathComponent("projects/-p/s.jsonl"))
+        XCTAssertEqual(read(shared.appendingPathComponent("projects/-p/s.jsonl")), "{}\n")
+        XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: account.appendingPathComponent("history.jsonl").path))
+    }
+
+    func testHistoryIsNeverMergedIntoItself() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("birdnion-history-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let account = base.appendingPathComponent("acct", isDirectory: true)
+        try write("{}\n", account.appendingPathComponent("projects/-p/s.jsonl"))
+        try write("{\"p\":1}\n", account.appendingPathComponent("history.jsonl"))
+
+        // The shared root resolves to the account dir itself.
+        ClaudeCLIAccountStore.linkSharedHistory(into: account, sharedRoot: account)
+
+        XCTAssertEqual(read(account.appendingPathComponent("projects/-p/s.jsonl")), "{}\n")
+        XCTAssertEqual(read(account.appendingPathComponent("history.jsonl")), "{\"p\":1}\n")
+        XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: account.appendingPathComponent("projects").path))
+    }
+
+    func testInterruptedAppendIsFinishedOnTheNextPass() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("birdnion-history-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let shared = base.appendingPathComponent("home/.claude", isDirectory: true)
+        let account = base.appendingPathComponent("acct", isDirectory: true)
+        try write("{\"n\":1}\n", shared.appendingPathComponent("projects/-p/s.jsonl"))
+        // A staged copy left behind, plus lines the session wrote afterwards.
+        try write("{\"n\":2}\n", account.appendingPathComponent("projects/-p/.s.jsonl.birdnion-merging"))
+        try write("{\"n\":3}\n", account.appendingPathComponent("projects/-p/s.jsonl"))
+        try write("{\"h\":1}\n", account.appendingPathComponent(".history.jsonl.birdnion-merging"))
+
+        ClaudeCLIAccountStore.linkSharedHistory(into: account, sharedRoot: shared)
+
+        let lines = read(shared.appendingPathComponent("projects/-p/s.jsonl"))?
+            .split(separator: "\n").map(String.init) ?? []
+        XCTAssertEqual(Set(lines), ["{\"n\":1}", "{\"n\":2}", "{\"n\":3}"])
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertEqual(read(shared.appendingPathComponent("history.jsonl")), "{\"h\":1}\n")
+        XCTAssertFalse(fm.fileExists(atPath: account.appendingPathComponent(".history.jsonl.birdnion-merging").path))
+        XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: account.appendingPathComponent("projects").path))
+    }
+
+    func testOverlappingRefreshesMergeHistoryOnce() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("birdnion-history-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let shared = base.appendingPathComponent("home/.claude", isDirectory: true)
+        let account = base.appendingPathComponent("acct", isDirectory: true)
+        let lines = (0..<5000).map { "{\"n\":\($0)}" }.joined(separator: "\n") + "\n"
+        try write(lines, account.appendingPathComponent("history.jsonl"))
+
+        DispatchQueue.concurrentPerform(iterations: 4) { _ in
+            ClaudeCLIAccountStore.linkSharedHistory(into: account, sharedRoot: shared)
+        }
+
+        XCTAssertEqual(read(shared.appendingPathComponent("history.jsonl"))?
+            .split(separator: "\n").count, 5000)
+    }
+
+    func testCostScanFollowsAProjectsRootThatIsASymlink() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("birdnion-roots-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let home = base.appendingPathComponent("home")
+        let shared = home.appendingPathComponent(".claude/projects")
+        try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+        let managed = base.appendingPathComponent("claude-accounts")
+        try fm.createDirectory(at: managed.appendingPathComponent("acct-a"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: managed.appendingPathComponent("acct-a/projects"), withDestinationURL: shared)
+
+        // The inherited dir comes first and is the symlinked one.
+        let roots = ClaudeCostScanner.defaultProjectsRoots(
+            environment: ["HOME": home.path,
+                          "CLAUDE_CONFIG_DIR": managed.appendingPathComponent("acct-a").path],
+            managedAccountsDir: managed)
+
+        XCTAssertEqual(roots.filter { $0.path.hasSuffix("/.claude/projects") }.count, 1)
+        XCTAssertFalse(roots.contains { (try? fm.destinationOfSymbolicLink(atPath: $0.path)) != nil },
+                       "no root is scanned through a symlink")
+    }
+
+    func testRemovingAnAccountWithSharedHistoryLeavesTheHistoryInPlace() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("birdnion-history-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: base) }
+        let shared = base.appendingPathComponent("home/.claude", isDirectory: true)
+        let account = base.appendingPathComponent("claude-accounts/gone", isDirectory: true)
+        try write("{}\n", account.appendingPathComponent("projects/-p/s.jsonl"))
+        ClaudeCLIAccountStore.linkSharedHistory(into: account, sharedRoot: shared)
+
+        try ClaudeCLIAccountStore.archiveConfigDir(account, id: "gone",
+                                                   archiveRoot: base.appendingPathComponent("archive"))
+
+        XCTAssertEqual(read(shared.appendingPathComponent("projects/-p/s.jsonl")), "{}\n")
+    }
+
     // MARK: - Claude cost roots
 
     func testInheritedConfigDirAddsToEveryAccountRootInsteadOfReplacingThem() throws {
