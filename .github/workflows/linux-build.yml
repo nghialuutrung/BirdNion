@@ -77,3 +77,57 @@ jobs:
             linux/src-tauri/target/release/bundle/rpm/*.rpm
             linux/src-tauri/target/release/bundle/appimage/*.AppImage
           if-no-files-found: warn
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: linux/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: linux/src-tauri
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Build and verify Windows x64 CLIProxyAPI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git clone --depth 1 https://github.com/hapo-nghialuu/CLIProxyAPI-private.git "$RUNNER_TEMP/CLIProxyAPI"
+          git -C "$RUNNER_TEMP/CLIProxyAPI" rev-parse HEAD
+          CLIPROXYAPI_SOURCE="$RUNNER_TEMP/CLIProxyAPI" scripts/build-cliproxy.sh
+          pwsh -File scripts/verify-windows-pe.ps1 src-tauri/binaries/cliproxyapi.exe
+
+      - name: Test frontend and Rust
+        run: |
+          npm ci
+          npm test
+          npx tsc --noEmit
+          cargo test --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Build unsigned NSIS installer
+        run: npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: birdnion-windows-x64-nsis-verification-only
+          path: |
+            linux/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            linux/src-tauri/binaries/cliproxyapi.exe.sha256
+          if-no-files-found: error

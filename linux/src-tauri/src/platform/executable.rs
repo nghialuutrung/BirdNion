@@ -34,19 +34,25 @@ where
         return find_candidate(PathBuf::from(name), name, &extensions, platform, &is_file);
     }
 
-    let path = platform_env(env, "PATH", platform)?;
-    let directories = search_directories(path, platform);
-    if platform == Platform::Windows && !has_explicit_extension(name, platform) {
-        return directories.iter().find_map(|directory| {
-            extensions.iter().find_map(|extension| {
-                let candidate = append_extension(directory.join(name), extension);
-                is_file(&candidate).then_some(candidate)
-            })
-        });
+    let path = platform_env(env, "PATH", platform);
+    let mut directories = path
+        .map(|path| search_directories(path, platform))
+        .unwrap_or_default();
+    if platform == Platform::Windows
+        && matches!(
+            name.to_str(),
+            Some("claude" | "codex" | "claude.cmd" | "codex.cmd" | "claude.exe" | "codex.exe")
+        )
+    {
+        if let Some(app_data) = platform_env(env, "APPDATA", platform) {
+            let npm = PathBuf::from(app_data).join("npm");
+            if npm.is_absolute() {
+                directories.push(npm);
+            }
+        }
     }
     directories.into_iter().find_map(|directory| {
-        let candidate = directory.join(name);
-        is_file(&candidate).then_some(candidate)
+        find_candidate(directory.join(name), name, &extensions, platform, &is_file)
     })
 }
 
@@ -176,6 +182,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_uses_path_order_and_exact_filename() {
         let values = env(&[("PATH", "/first:/second")]);
@@ -197,6 +204,32 @@ mod tests {
         assert_eq!(
             resolve("tool", &values, Platform::Windows, &files),
             Some(files[0].clone())
+        );
+    }
+
+    #[test]
+    fn windows_claude_and_codex_use_npm_shims_when_not_on_path() {
+        let app_data = if cfg!(windows) {
+            r"C:\Users\Bảo Ngọc\AppData\Roaming"
+        } else {
+            "/users/Bảo Ngọc/AppData/Roaming"
+        };
+        let values = env(&[("APPDATA", app_data), ("PATH", r"C:\Program Files\Agents")]);
+        let shim = PathBuf::from(app_data).join("npm").join("claude.CMD");
+        let native = PathBuf::from(r"C:\Program Files\Agents").join("codex.EXE");
+        let npm_codex = PathBuf::from(app_data).join("npm").join("codex.CMD");
+        assert_eq!(
+            resolve("claude", &values, Platform::Windows, &[shim.clone()]),
+            Some(shim)
+        );
+        assert_eq!(
+            resolve(
+                "codex",
+                &values,
+                Platform::Windows,
+                &[npm_codex, native.clone()]
+            ),
+            Some(native)
         );
     }
 
@@ -291,6 +324,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_preserves_empty_path_component_as_current_directory() {
         let values = env(&[("PATH", ":/usr/bin")]);

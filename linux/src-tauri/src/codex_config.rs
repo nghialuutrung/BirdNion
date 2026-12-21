@@ -27,8 +27,8 @@ pub fn codex_home() -> PathBuf {
             return PathBuf::from(t);
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".codex")
+    let home = crate::platform::paths::home_with_env_override().unwrap_or_else(|| ".".into());
+    home.join(".codex")
 }
 
 pub fn target_config_path() -> PathBuf {
@@ -740,9 +740,8 @@ pub fn profile_state(profile_id: &str) -> CodexProfileState {
 }
 
 fn format_home_path(path: &Path) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        let home_path = PathBuf::from(&home);
-        if let Ok(rel) = path.strip_prefix(&home_path) {
+    if let Some(home) = crate::platform::paths::home_with_env_override() {
+        if let Ok(rel) = path.strip_prefix(&home) {
             return format!("~/{}", rel.display());
         }
     }

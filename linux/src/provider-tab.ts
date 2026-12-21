@@ -60,12 +60,16 @@ export type ProviderStatus = {
   lastUpdated: number;
   error?: string;
   accountLabel?: string;
+  claudeWeb?: {
+    email?: string | null;
+    organization?: string | null;
+    loginMethod: string;
+    spend?: { used: number; limit: number; currency: string };
+  };
   creditsRemaining?: number;
   /** Unused manual-reset credits returned by Codex's best-effort endpoint. */
   resetCreditsAvailable?: number;
-  /** Codex web-dashboard extras (best-effort cookie enrichment) — port of
-   * macOS `CodexWebExtras`. `codeReviewRemainingPercent` is never populated
-   * on Linux (see provider backend docs). */
+  /** Codex web-dashboard extras when supplied by the quota response. */
   signedInEmail?: string;
   codeReviewRemainingPercent?: number;
   creditsPurchaseUrl?: string;
@@ -350,7 +354,7 @@ function extrasParts(status: ProviderStatus): string[] {
   const creditsText = providerCreditsText(status);
   if (creditsText) parts.push(creditsText);
   if (status.codeReviewRemainingPercent !== undefined) {
-    parts.push(`Code review ${status.codeReviewRemainingPercent}%`);
+    parts.push(`${t("provider.codeReview")} ${status.codeReviewRemainingPercent}%`);
   }
   if (status.creditsHistoryCount !== undefined) {
     parts.push(t("creditsHistoryCount", { n: status.creditsHistoryCount }));

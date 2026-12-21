@@ -85,13 +85,9 @@ fn grok_home() -> PathBuf {
             return PathBuf::from(h);
         }
     }
-    dirs_home().join(".grok")
-}
-
-fn dirs_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    crate::platform::paths::home_with_env_override()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".grok")
 }
 
 fn load_credentials() -> Result<GrokCreds, String> {

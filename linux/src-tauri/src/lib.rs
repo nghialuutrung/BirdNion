@@ -2,6 +2,8 @@
 //! usage-report commands the web UI calls. The window hides on close so the
 //! app lives in the tray, mirroring the macOS menu-bar behavior.
 
+mod agent_settings;
+mod claude_accounts;
 mod claude_code;
 mod claude_scanner;
 mod cli_proxy;
@@ -10,9 +12,11 @@ mod codex_config;
 mod codex_scanner;
 mod config;
 mod cost_history;
+mod demo;
 mod elevenlabs_keys;
 mod freemodel_accounts;
 mod grok_scanner;
+mod hooks;
 mod installed_agents;
 mod kiro_scanner;
 mod local_cost;
@@ -26,6 +30,10 @@ mod providers;
 mod storage;
 mod updater;
 mod usage;
+#[cfg(windows)]
+mod windows_shortcut;
+#[cfg(windows)]
+mod windows_window;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1085,6 +1093,20 @@ async fn test_provider(id: String) -> providers::ProviderStatus {
     }
 }
 
+#[tauri::command]
+async fn display_currency_rates() -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let body = providers::shared_client()
+        .get("https://open.er-api.com/v6/latest/USD")
+        .timeout(Duration::from_secs(8))
+        .send().await.map_err(|error| error.to_string())?
+        .error_for_status().map_err(|error| error.to_string())?
+        .json::<serde_json::Value>().await.map_err(|error| error.to_string())?;
+    if body["result"] != "success" {
+        return Err("Exchange rates unavailable".into());
+    }
+    body["rates"].as_object().cloned().ok_or_else(|| "Invalid exchange rates".into())
+}
+
 /// Claude Admin API org usage/cost dashboard (30-day). None when no admin
 /// key is configured (env vars or the Claude row's `adminApiKey` field) or
 /// the fetch fails — the Claude tab simply omits the extra card.
@@ -1340,6 +1362,14 @@ struct CodexAccountsState {
     active_id: String,
     quota_snapshots: HashMap<String, codex_accounts::AccountQuotaSnapshot>,
     settings: config::Settings,
+}
+
+#[tauri::command]
+async fn claude_account_action(action: String, value: String) -> Result<claude_accounts::State, String> {
+    tauri::async_runtime::spawn_blocking(move || claude_accounts::action(&action, &value))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -1995,6 +2025,31 @@ fn set_tray_tooltip(app: tauri::AppHandle, tooltip: String) {
     }
 }
 
+#[tauri::command]
+fn windows_tray_icon_size(app: tauri::AppHandle) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        Some(windows_window::tray_icon_size(&app))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+#[tauri::command]
+fn localize_live_quota_menu(
+    item: tauri::State<'_, MenuItem<tauri::Wry>>,
+    vietnamese: bool,
+) -> Result<(), String> {
+    let text = if vietnamese { "Ghim Live Quota" } else { "Pin Live Quota" };
+    if item.text().map_err(|error| error.to_string())? == text {
+        return Ok(());
+    }
+    item.set_text(text).map_err(|error| error.to_string())
+}
+
 /// Quit the whole process (footer / settings parity with macOS popover Quit).
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
@@ -2110,7 +2165,7 @@ async fn open_side_panel(
     // Dựng ẩn rồi mới hiện: tránh nháy, và cho phép huỷ giữa chừng.
     // Seed payload trước khi script chạy để panel không nháy trống.
     let init = format!("window.__BIRDNION_PANEL__={payload_json};");
-    let win = WebviewWindowBuilder::new(&app, "panel", WebviewUrl::App("panel.html".into()))
+    let builder = WebviewWindowBuilder::new(&app, "panel", WebviewUrl::App("panel.html".into()))
         .title("BirdNion")
         .inner_size(340.0, 430.0)
         .resizable(false)
@@ -2123,9 +2178,11 @@ async fn open_side_panel(
         // — hover mở panel xong là không cách nào đóng lại được. macOS dùng
         // NSPanel không-thành-key chính vì lý do này.
         .focused(false)
-        .initialization_script(&init)
-        .build()
-        .map_err(|e| e.to_string())?;
+        .incognito(*demo::ENABLED)
+        .initialization_script(&init);
+    #[cfg(windows)]
+    let builder = builder.focusable(false);
+    let win = builder.build().map_err(|e| e.to_string())?;
     position_panel_beside_main(&app, &win);
     // Chuột đã rời trong lúc dựng → không hiện nữa.
     if PANEL_WANTED.load(Ordering::SeqCst) {
@@ -2194,11 +2251,16 @@ fn position_panel_beside_main(app: &tauri::AppHandle, panel: &tauri::WebviewWind
     let Some(main) = app.get_webview_window("main") else {
         return;
     };
-    let (Ok(pos), Ok(size)) = (main.outer_position(), main.outer_size()) else {
-        return;
-    };
-    let x = pos.x + size.width as i32 + 4;
-    let _ = panel.set_position(tauri::PhysicalPosition::new(x, pos.y));
+    #[cfg(windows)]
+    windows_window::position_panel(&main, panel);
+    #[cfg(not(windows))]
+    {
+        let (Ok(pos), Ok(size)) = (main.outer_position(), main.outer_size()) else {
+            return;
+        };
+        let x = pos.x + size.width as i32 + 4;
+        let _ = panel.set_position(tauri::PhysicalPosition::new(x, pos.y));
+    }
 }
 
 /// Khớp chiều cao panel với nội dung thật (macOS `refitToContent`).
@@ -2218,7 +2280,14 @@ fn resize_side_panel(app: tauri::AppHandle, height: f64) -> Result<(), String> {
         .current_monitor()
         .ok()
         .flatten()
-        .map(|m| m.size().height as f64 / scale - PANEL_SCREEN_MARGIN * 2.0)
+        .map(|m| {
+            let height = if cfg!(windows) {
+                m.work_area().size.height
+            } else {
+                m.size().height
+            };
+            height as f64 / scale - PANEL_SCREEN_MARGIN * 2.0
+        })
         .unwrap_or(900.0);
     let clamped = height.max(PANEL_MIN_HEIGHT).min(available);
 
@@ -2231,7 +2300,7 @@ fn resize_side_panel(app: tauri::AppHandle, height: f64) -> Result<(), String> {
 /// Open (or focus) the dedicated Settings window — macOS Settings scene parity
 /// (780×720, separate from the tray popover).
 #[tauri::command]
-fn open_settings_window(app: tauri::AppHandle, section: Option<String>) -> Result<(), String> {
+async fn open_settings_window(app: tauri::AppHandle, section: Option<String>) -> Result<(), String> {
     open_settings_window_impl(&app, section.as_deref())
 }
 
@@ -2252,9 +2321,10 @@ fn open_settings_window_impl(app: &tauri::AppHandle, section: Option<&str>) -> R
         let _ = existing.set_focus();
         return Ok(());
     }
-    // Dedicated settings.html entry — never shares the popover main.ts path
-    // (blank/spinning Settings was caused by wrong branch + blocked await paint).
     let mut init = String::from("window.__BIRDNION_MODE__='settings';");
+    if cfg!(windows) {
+        init.push_str("window.__BIRDNION_WINDOWS_TITLEBAR__=true;");
+    }
     if let Some(sec) = section {
         init.push_str(&format!(
             "localStorage.setItem('birdnion.settingsSection',{});",
@@ -2267,6 +2337,8 @@ fn open_settings_window_impl(app: &tauri::AppHandle, section: Option<&str>) -> R
         .inner_size(920.0, 620.0)
         .min_inner_size(780.0, 520.0)
         .resizable(true)
+        .decorations(!cfg!(windows))
+        .incognito(*demo::ENABLED)
         .initialization_script(&init)
         .build()
         .map_err(|e| e.to_string())?;
@@ -2278,9 +2350,38 @@ fn show_main_window(app: &tauri::AppHandle) {
     use tauri::Manager;
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
+        #[cfg(windows)]
+        windows_window::anchor_popover(&window);
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+#[tauri::command]
+fn get_burn_down_open(app: tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    app.get_webview_window("burn-down")
+        .is_some_and(|window| window.is_visible().unwrap_or(false))
+}
+
+#[tauri::command]
+async fn set_burn_down_open(app: tauri::AppHandle, open: bool) -> Result<(), String> {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+    if let Some(window) = app.get_webview_window("burn-down") {
+        return if open { window.show() } else { window.hide() }.map_err(|err| err.to_string());
+    }
+    if open {
+        WebviewWindowBuilder::new(&app, "burn-down", WebviewUrl::App("burn-down.html".into()))
+            .title("BirdNion · Live Quota")
+            .inner_size(338.0, 390.0)
+            .min_inner_size(290.0, 265.0)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .incognito(*demo::ENABLED)
+            .build()
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }
 
 /// Ẩn popover thì panel phụ phải đi cùng — nếu không nó lơ lửng một mình
@@ -2304,26 +2405,20 @@ fn toggle_main_window(app: &tauri::AppHandle) {
             let _ = window.hide();
             hide_side_panel_with_popover(app);
         } else {
-            let _ = window.show();
-            let _ = window.set_focus();
+            show_main_window(app);
         }
     }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
-        }))
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ))
-        .invoke_handler(tauri::generate_handler![
+    let mut context = tauri::generate_context!();
+    if *demo::ENABLED {
+        for window in &mut context.config_mut().app.windows {
+            window.incognito = true;
+        }
+    }
+    let production_handler: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
             claude_usage_report,
             codex_usage_report,
             grok_usage_report,
@@ -2347,6 +2442,13 @@ pub fn run() {
             list_plugin_providers,
             provider_onboarding_detection,
             test_provider,
+            display_currency_rates,
+            agent_settings::get_agent_settings,
+            agent_settings::save_agent_settings,
+            hooks::get_hooks,
+            hooks::save_hooks,
+            hooks::observe_hooks,
+            providers::kilo::kilo_list_organizations,
             claude_admin_usage,
             claude_code_state,
             claude_code_apply,
@@ -2371,6 +2473,7 @@ pub fn run() {
             codex_delete,
             codex_ensure_counterpart,
             codex_ensure_preset,
+            claude_account_action,
             codex_accounts_list,
             codex_account_save_current,
             codex_account_switch,
@@ -2402,15 +2505,55 @@ pub fn run() {
             notify,
             set_autostart,
             get_autostart,
+            #[cfg(windows)]
+            windows_shortcut::get_popover_shortcut,
+            #[cfg(windows)]
+            windows_shortcut::set_popover_shortcut,
+            get_burn_down_open,
+            set_burn_down_open,
             set_tray_status,
             set_tray_tooltip,
+            windows_tray_icon_size,
+            localize_live_quota_menu,
             quit_app,
             open_settings_window,
             updater::check_update,
             storage::provider_storage,
             storage::format_storage_bytes
-        ])
+        ];
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(
+        tauri_plugin_global_shortcut::Builder::new()
+            .with_handler(|app, _, event| {
+                if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                    toggle_main_window(app);
+                }
+            })
+            .build(),
+    );
+    builder
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|arg| arg == "--autostart") {
+                show_main_window(app);
+            }
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            cfg!(windows).then_some(vec!["--autostart"]),
+        ))
+        .invoke_handler(move |invoke| {
+            if *demo::ENABLED {
+                demo::handle(invoke).is_none_or(&production_handler)
+            } else {
+                production_handler(invoke)
+            }
+        })
         .setup(|app| {
+            use tauri::Manager;
             // Tray context menu mirrors the macOS status-item menu / popover footer:
             // open the quota popover, open Settings window, About, Quit.
             // Left-click on macOS toggles the main popover (show_menu_on_left_click = false).
@@ -2420,6 +2563,15 @@ pub fn run() {
             let about = MenuItem::with_id(app, "about", "Giới thiệu BirdNion", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Thoát BirdNion", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &settings, &about, &quit])?;
+            let live_quota = MenuItem::with_id(app, "live-quota", "Pin Live Quota", true, None::<&str>)?;
+            menu.insert(&live_quota, 1)?;
+            app.manage(live_quota);
+            #[cfg(windows)]
+            if *demo::ENABLED {
+                let test_toast =
+                    MenuItem::with_id(app, "demo-toast", "Test demo notification", true, None::<&str>)?;
+                menu.insert(&test_toast, 4)?;
+            }
 
             let mut tray = TrayIconBuilder::with_id("main-tray")
                 .icon(
@@ -2431,12 +2583,29 @@ pub fn run() {
                 // Linux: menu on click is the only reliable path (no tray click events).
                 .show_menu_on_left_click(cfg!(target_os = "linux"))
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => show_main_window(app),
-                    "settings" => {
-                        let _ = open_settings_window_impl(app, Some("general"));
+                    "live-quota" => {
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = set_burn_down_open(app, true).await;
+                        });
                     }
-                    "about" => {
-                        let _ = open_settings_window_impl(app, Some("about"));
+                    "show" => show_main_window(app),
+                    id @ ("settings" | "about") => {
+                        let app = app.clone();
+                        let section = if id == "settings" { "general" } else { "about" };
+                        tauri::async_runtime::spawn(async move {
+                            let _ = open_settings_window_impl(&app, Some(section));
+                        });
+                    }
+                    #[cfg(windows)]
+                    "demo-toast" if *demo::ENABLED => {
+                        if let Err(error) = notify(
+                            app.clone(),
+                            "BirdNion demo".into(),
+                            "Claude · 5h quota: 22% remaining (sample data)".into(),
+                        ) {
+                            eprintln!("Không thể gửi thông báo demo: {error}");
+                        }
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -2459,22 +2628,63 @@ pub fn run() {
             }
 
             tray.build(app)?;
+            #[cfg(windows)]
+            windows_shortcut::initialize(app.handle());
 
             // Restore the loopback CLIProxyAPI helper when a previously
             // activated embedded profile is still registered (non-blocking).
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                cli_proxy::restore_if_configured(&handle).await;
-            });
+            if !*demo::ENABLED {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    cli_proxy::restore_if_configured(&handle).await;
+                });
+            }
 
             Ok(())
         })
+        .on_page_load(|webview, payload| {
+            if *demo::ENABLED && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                let _ = webview.eval("document.documentElement.dataset.demo = 'true'");
+            }
+            #[cfg(windows)]
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                use tauri::Manager;
+                if let Some(window) = webview.get_webview_window(webview.label()) {
+                    let _ = window.eval("document.documentElement.dataset.platform = 'windows'");
+                    windows_window::decorate(&window);
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = (webview, payload);
+        })
         .on_window_event(|window, event| {
             use tauri::Manager;
+            #[cfg(windows)]
+            if window.label() == "main" {
+                if let Some(main) = window.app_handle().get_webview_window("main") {
+                    match event {
+                        tauri::WindowEvent::Resized(_) if main.is_visible().unwrap_or(false) => {
+                            windows_window::anchor_popover(&main);
+                            if let Some(panel) = window
+                                .app_handle()
+                                .get_webview_window("panel")
+                                .filter(|panel| panel.is_visible().unwrap_or(false))
+                            {
+                                windows_window::position_panel(&main, &panel);
+                            }
+                        }
+                        tauri::WindowEvent::Focused(false) => {
+                            let _ = main.hide();
+                            hide_side_panel_with_popover(window.app_handle());
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 // Settings is a real window — destroy on close.
                 // Main popover stays tray-resident (hide only).
-                if window.label() == "settings" {
+                if matches!(window.label(), "settings" | "burn-down") {
                     return;
                 }
                 let _ = window.hide();
@@ -2486,6 +2696,6 @@ pub fn run() {
                 api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

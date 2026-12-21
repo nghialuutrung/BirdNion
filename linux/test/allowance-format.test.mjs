@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 
 const values = new Map([["birdnion.lang", "en"]]);
@@ -59,9 +60,9 @@ const stubs = new Map([
   ["@tauri-apps/plugin-opener", "export const openUrl=()=>Promise.resolve();"],
 ]);
 const server = await createServer({
-  root: new URL("..", import.meta.url).pathname,
+  root: fileURLToPath(new URL("..", import.meta.url)),
   configFile: false,
-  server: { middlewareMode: true, hmr: false },
+  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
   appType: "custom",
   optimizeDeps: { noDiscovery: true },
   plugins: [{
@@ -76,8 +77,8 @@ const server = await createServer({
     },
   }],
 });
-const { providerCard, quotaAllowanceText } = await server.ssrLoadModule("/src/provider-tab.ts");
 test.after(async () => server.close());
+const { providerCard, quotaAllowanceText } = await server.ssrLoadModule("/src/provider-tab.ts");
 
 test("native allowance formats exact USD and character values", () => {
   assert.equal(quotaAllowanceText({

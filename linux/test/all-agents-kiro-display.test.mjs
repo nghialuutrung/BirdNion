@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 
 import { combine, combinedDaySourceUsage } from "../src/usage.ts";
 
@@ -82,9 +83,9 @@ test("Cost by Model and Token hide only Kiro synthetic Other", async () => {
   const sidePanelStub = "\0all-agents-kiro-display-side-panel";
   const { createServer } = await import("vite");
   const server = await createServer({
-    root: new URL("..", import.meta.url).pathname,
+    root: fileURLToPath(new URL("..", import.meta.url)),
     configFile: false,
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     appType: "custom",
     optimizeDeps: { noDiscovery: true },
     plugins: [{

@@ -668,6 +668,7 @@ mod tests {
         let now = Local::now();
         write_session(&home, "encoded/extra", "session-a", now, None);
         write_session(&home, r"encoded\private", "session-b", now, None);
+        #[cfg(unix)]
         write_session(&home, "encoded\nprivate", "session-c", now, None);
         std::env::set_var("GROK_HOME", &home);
 
@@ -675,7 +676,7 @@ mod tests {
 
         std::env::remove_var("GROK_HOME");
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(scan.usage.today_tokens, 300_000);
+        assert_eq!(scan.usage.today_tokens, if cfg!(unix) { 300_000 } else { 200_000 });
         assert!(scan.projects.is_empty());
         let root = PathBuf::from("/tmp/grok/sessions");
         assert!(grok_project_identity(&root, &root.join("encoded/session/other.json")).is_none());
@@ -692,7 +693,7 @@ mod tests {
             "-Users-alice-repo",
             "session-b",
             now,
-            Some("/Users/alice/private/repo"),
+            Some(if cfg!(windows) { "C:/Users/alice/private/repo" } else { "/Users/alice/private/repo" }),
         );
         std::env::set_var("GROK_HOME", &home);
 

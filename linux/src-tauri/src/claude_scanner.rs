@@ -228,17 +228,8 @@ fn fallback_project_identity(root: &Path, file: &Path) -> Option<ProjectIdentity
 /// entry's `projects/` subdir); otherwise both XDG and legacy homes are
 /// scanned — identical to the Swift scanner.
 pub fn default_roots() -> Vec<PathBuf> {
-    let platform = crate::platform::paths::Platform::current();
-    crate::platform::paths::claude_config_dirs()
-        .into_iter()
-        .map(|path| {
-            if crate::platform::paths::is_projects_dir(&path, platform) {
-                path
-            } else {
-                path.join("projects")
-            }
-        })
-        .collect()
+    use crate::platform::paths::{claude_project_roots_from, current_env, Platform};
+    claude_project_roots_from(&current_env(), Platform::current())
 }
 
 /// Scan restricted to files touched inside `scan_days` — the shared

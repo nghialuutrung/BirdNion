@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the bundled CLIProxyAPI helper for BirdNion Linux (Tauri).
-# Output: linux/src-tauri/binaries/cliproxyapi
+# Build the bundled CLIProxyAPI helper for BirdNion Tauri.
+# Output: linux/src-tauri/binaries/cliproxyapi (cliproxyapi.exe on Windows)
 #
 # Env overrides:
 #   CLIPROXYAPI_SOURCE  — Go project root (default: $HOME/Desktop/CLIProxyAPI)
@@ -41,6 +41,9 @@ export CGO_ENABLED=0
 # Host defaults when unset (CI sets GOOS=linux for Linux packages).
 export GOOS="${GOOS:-$("$GO_BIN" env GOOS)}"
 export GOARCH="${GOARCH:-$("$GO_BIN" env GOARCH)}"
+if [[ "$GOOS" == windows ]]; then
+  OUT+=".exe"
+fi
 
 echo "Building cliproxyapi → $OUT"
 echo "  source: $SRC"

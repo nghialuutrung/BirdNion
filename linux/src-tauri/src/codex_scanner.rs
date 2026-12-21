@@ -666,9 +666,8 @@ fn resolve_codex_fork_baseline(
 /// only contain copied auth state; the CLI keeps writing rollout logs to its
 /// system `$CODEX_HOME`/`~/.codex` home regardless of the selected account.
 pub fn default_roots() -> Vec<PathBuf> {
-    crate::platform::paths::codex_home()
-        .map(|home| vec![home.join("sessions"), home.join("archived_sessions")])
-        .unwrap_or_default()
+    use crate::platform::paths::{codex_session_roots_from, current_env, Platform};
+    codex_session_roots_from(&current_env(), Platform::current())
 }
 
 pub fn usage_scan() -> Option<CodexUsageScan> {
@@ -2425,6 +2424,12 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    macro_rules! absolute_fixture {
+        ($path:literal) => {
+            if cfg!(windows) { concat!("C:", $path) } else { $path }
+        };
+    }
+
     fn scan(roots: &[PathBuf], now: DateTime<Local>) -> Option<UsageReport> {
         scan_with_projects(roots, now).map(|scan| scan.usage)
     }
@@ -2614,16 +2619,25 @@ mod tests {
 
     #[test]
     fn codex_project_key_is_domain_separated_normalized_and_private() {
-        let identity = codex_project_identity("/Users/alice/private/../repo/").unwrap();
+        let identity = codex_project_identity(if cfg!(windows) {
+            r"C:\Users\alice\private\..\repo\"
+        } else {
+            "/Users/alice/private/../repo/"
+        })
+        .unwrap();
 
         assert_eq!(
             identity.key,
-            "ad1f4957b96b2e55d2ae919d1d5d901cd9d763fe5beab90da12c5d361fb00f07"
+            if cfg!(windows) {
+                "d9286528e1ee919c24bd26401c0a7cbd8b16d79b5a02f295abf07412485aa183"
+            } else {
+                "ad1f4957b96b2e55d2ae919d1d5d901cd9d763fe5beab90da12c5d361fb00f07"
+            }
         );
         assert_eq!(identity.display_name, "repo");
         assert!(!identity.key.contains("alice"));
         assert!(codex_project_identity("relative/repo").is_none());
-        assert!(codex_project_identity("/Users/alice/secret\nrepo").is_none());
+        assert!(codex_project_identity(absolute_fixture!("/Users/alice/secret\nrepo")).is_none());
     }
 
     #[test]
@@ -2644,7 +2658,7 @@ mod tests {
         let now = Local::now();
         let ts = now.to_rfc3339();
         let lines = [
-            session_meta_with_cwd(&ts, "same-id", None, Some("/Users/alice/repo")),
+            session_meta_with_cwd(&ts, "same-id", None, Some(absolute_fixture!("/Users/alice/repo"))),
             turn_context("gpt-5"),
             token_count(&ts, 100_000, 0, 0, 100_000),
         ];
@@ -2677,7 +2691,7 @@ mod tests {
             &base.join("sessions"),
             "rollout-live.jsonl",
             &[
-                session_meta_with_cwd(&ts, "same-id", None, Some("/Users/alice/one")),
+                session_meta_with_cwd(&ts, "same-id", None, Some(absolute_fixture!("/Users/alice/one"))),
                 turn_context("gpt-5"),
                 token_count(&ts, 100_000, 0, 0, 100_000),
             ],
@@ -2686,7 +2700,7 @@ mod tests {
             &base.join("archived_sessions"),
             "rollout-archived.jsonl",
             &[
-                session_meta_with_cwd(&ts, "same-id", None, Some("/Users/alice/two")),
+                session_meta_with_cwd(&ts, "same-id", None, Some(absolute_fixture!("/Users/alice/two"))),
                 turn_context("gpt-5"),
                 token_count(&ts, 100_000, 0, 0, 100_000),
             ],
@@ -2702,7 +2716,7 @@ mod tests {
         assert!(scan.projects.is_empty());
         assert_eq!(scan.retractions.len(), 1);
         let retraction = &scan.retractions[0];
-        let old_project = codex_project_identity("/Users/alice/one").unwrap();
+        let old_project = codex_project_identity(absolute_fixture!("/Users/alice/one")).unwrap();
         assert_eq!(retraction.project_key, old_project.key);
         assert_eq!(retraction.retraction_id.len(), 64);
         assert!(!retraction.retraction_id.contains("same-id"));
@@ -2718,7 +2732,7 @@ mod tests {
         let now = Local::now();
         let ts = now.to_rfc3339();
         let session_lines = [
-            session_meta_with_cwd(&ts, "private-session-id", None, Some("/work/a")),
+            session_meta_with_cwd(&ts, "private-session-id", None, Some(absolute_fixture!("/work/a"))),
             turn_context("gpt-5"),
             token_count(&ts, 80_000, 20_000, 20_000, 100_000),
         ];
@@ -2729,7 +2743,7 @@ mod tests {
         assert!(first.retractions.is_empty());
 
         let conflicting_lines = [
-            session_meta_with_cwd(&ts, "private-session-id", None, Some("/work/b")),
+            session_meta_with_cwd(&ts, "private-session-id", None, Some(absolute_fixture!("/work/b"))),
             turn_context("gpt-5"),
             token_count(&ts, 80_000, 20_000, 20_000, 100_000),
             token_count(&ts, 20_000, 0, 0, 20_000),
@@ -2789,7 +2803,7 @@ mod tests {
             &base.join("sessions"),
             "rollout-control.jsonl",
             &[
-                session_meta_with_cwd(&ts, "control-id", None, Some("/Users/alice/secret\\nrepo")),
+                session_meta_with_cwd(&ts, "control-id", None, Some(absolute_fixture!("/Users/alice/secret\\nrepo"))),
                 turn_context("gpt-5"),
                 token_count(&ts, 25_000, 0, 0, 25_000),
             ],
@@ -2875,7 +2889,7 @@ mod tests {
             &root,
             "rollout-parent.jsonl",
             &[
-                session_meta_with_cwd(&ts, "parent", None, Some("/work/repo")),
+                session_meta_with_cwd(&ts, "parent", None, Some(absolute_fixture!("/work/repo"))),
                 turn_context("gpt-5"),
                 token_count_cumulative(&ts, (100_000, 0, 0, 100_000), (100_000, 0, 0, 100_000)),
             ],
@@ -2884,7 +2898,7 @@ mod tests {
             &root,
             "rollout-fork.jsonl",
             &[
-                session_meta_with_cwd(&ts, "fork", Some("parent"), Some("/work/repo")),
+                session_meta_with_cwd(&ts, "fork", Some("parent"), Some(absolute_fixture!("/work/repo"))),
                 turn_context("gpt-5"),
                 token_count_cumulative(&ts, (100_000, 0, 0, 100_000), (100_000, 0, 0, 100_000)),
                 token_count_cumulative(&ts, (10_000, 0, 0, 10_000), (110_000, 0, 0, 110_000)),
@@ -2894,7 +2908,7 @@ mod tests {
             &root,
             "rollout-duplicate-a.jsonl",
             &[
-                session_meta_with_cwd(&ts, "duplicate", None, Some("/work/alpha")),
+                session_meta_with_cwd(&ts, "duplicate", None, Some(absolute_fixture!("/work/alpha"))),
                 token_count(&ts, 20, 0, 0, 20),
             ],
         );
@@ -2902,7 +2916,7 @@ mod tests {
             &root,
             "rollout-duplicate-b.jsonl",
             &[
-                session_meta_with_cwd(&ts, "duplicate", None, Some("/work/beta")),
+                session_meta_with_cwd(&ts, "duplicate", None, Some(absolute_fixture!("/work/beta"))),
                 token_count(&ts, 20, 0, 0, 20),
                 token_count(&ts, 30, 0, 0, 30),
             ],
@@ -3159,7 +3173,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let now = Local::now();
         let turn = priority::turn_digest("turn-1");
-        let project = codex_project_identity("/work/repo").unwrap();
+        let project = codex_project_identity(absolute_fixture!("/work/repo")).unwrap();
         let records = vec![
             incremental::SafeRecord::Meta {
                 session: Some("safe-session-hash".into()),

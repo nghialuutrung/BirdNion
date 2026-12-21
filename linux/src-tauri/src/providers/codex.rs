@@ -13,11 +13,9 @@
 //! hits the *same* `wham/usage` endpoint using a browser session cookie for
 //! `chatgpt.com` instead of the OAuth bearer token. This covers the
 //! `credits_remaining` + rate-limit windows the Swift dashboard preflight
-//! gets over plain JSON. Note: Swift's "Code review remaining %" is parsed
-//! from the *rendered* dashboard page body via a hidden WKWebView (regex over
-//! DOM text, see `OpenAIDashboardParser.parseCodeReviewRemainingPercent`) —
-//! there is no headless/JSON equivalent, so that field is intentionally not
-//! ported here. Cookie-fallback failures never break the primary OAuth status.
+//! gets over plain JSON. Code review quota is shown when the JSON response
+//! includes a named code review limit; dashboard-only text is not scraped.
+//! Cookie-fallback failures never break the primary OAuth status.
 
 use crate::codex_accounts;
 use crate::config;
@@ -1151,6 +1149,7 @@ async fn fetch_cookie_fallback(cfg: &config::Provider, name: &str) -> ProviderSt
         account_label: Some(label),
         credits_remaining,
         signed_in_email: extras.signed_in_email,
+        code_review_remaining_percent: extras.code_review_remaining_percent,
         credits_purchase_url: extras.credits_purchase_url,
         credits_history_count: extras.credits_history_count,
         source_label: Some("Cookie".to_string()),
@@ -1165,11 +1164,10 @@ fn credits_balance(body: &Value) -> Option<f64> {
         .and_then(Value::as_f64)
 }
 
-/// Pure dashboard-extras mapping from a `wham/usage` payload — port of the
-/// JSON-derivable subset of `CodexWebDashboard.map(_:)`. `codeReviewRemainingPercent`
-/// has no equivalent here (see module docs) and is always left `None`.
+/// Pure dashboard-extras mapping from a `wham/usage` payload.
 struct DashboardExtras {
     signed_in_email: Option<String>,
+    code_review_remaining_percent: Option<i32>,
     credits_purchase_url: Option<String>,
     credits_history_count: Option<i32>,
 }
@@ -1178,6 +1176,7 @@ fn dashboard_extras(body: &Value) -> DashboardExtras {
     let credits = body.get("credits");
     DashboardExtras {
         signed_in_email: body.get("email").and_then(Value::as_str).map(String::from),
+        code_review_remaining_percent: code_review_remaining_percent(body),
         credits_purchase_url: credits
             .and_then(|c| c.get("purchase_url").or_else(|| c.get("purchase_url_web")))
             .and_then(Value::as_str)
@@ -1188,6 +1187,20 @@ fn dashboard_extras(body: &Value) -> DashboardExtras {
             .filter(|events| !events.is_empty())
             .map(|events| events.len() as i32),
     }
+}
+
+fn code_review_remaining_percent(body: &Value) -> Option<i32> {
+    body["additional_rate_limits"].as_array()?.iter().find_map(|entry| {
+        let is_review = ["limit_name", "metered_feature"].iter().any(|key| {
+            entry[*key].as_str().is_some_and(|name| {
+                title_case(name).eq_ignore_ascii_case("Code Review")
+            })
+        });
+        if !is_review { return None; }
+        let limit = &entry["rate_limit"];
+        let window = parse_window(&limit["primary_window"]).or_else(|| parse_window(&limit["secondary_window"]))?;
+        Some(100 - clamp_window(window).used_percent as i32)
+    })
 }
 
 /// True when either payload reports unlimited credits.
@@ -1242,6 +1255,9 @@ async fn build_success(
         credits_remaining,
         reset_credits_available,
         signed_in_email,
+        code_review_remaining_percent: extras.code_review_remaining_percent.or_else(|| {
+            cookie_extras.as_ref().and_then(|extras| extras.code_review_remaining_percent)
+        }),
         credits_purchase_url,
         credits_history_count,
         plan_type: plan_from_id_token(creds.id_token.as_deref()),
@@ -2361,5 +2377,15 @@ mod tests {
 
         let extras_empty_events = dashboard_extras(&json!({"credits": {"credit_events": []}}));
         assert!(extras_empty_events.credits_history_count.is_none());
+    }
+
+    #[test]
+    fn code_review_only_uses_the_named_review_limit() {
+        let body = json!({"additional_rate_limits": [
+            {"metered_feature": "spark", "rate_limit": {"primary_window": {"used_percent": 80}}},
+            {"limit_name": "code_review", "rate_limit": {"secondary_window": {"used_percent": 32}}}
+        ]});
+        assert_eq!(dashboard_extras(&body).code_review_remaining_percent, Some(68));
+        assert_eq!(dashboard_extras(&json!({})).code_review_remaining_percent, None);
     }
 }

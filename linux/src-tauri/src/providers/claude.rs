@@ -115,17 +115,20 @@ fn load_from_env() -> Option<Credentials> {
     None
 }
 
-fn load_from_file() -> Option<Credentials> {
-    crate::platform::paths::claude_credential_dirs()
-        .into_iter()
+fn load_from_file(dirs: impl IntoIterator<Item = std::path::PathBuf>) -> Option<Credentials> {
+    dirs.into_iter()
         .find_map(|directory| {
-            let contents = std::fs::read_to_string(directory.join(".credentials.json")).ok()?;
-            parse_oauth_credentials(&contents)
+            let data = crate::platform::atomic_file::read_regular_file_bounded(
+                &directory.join(".credentials.json"), 1024 * 1024).ok()??;
+            parse_oauth_credentials(std::str::from_utf8(&data).ok()?)
         })
 }
 
-fn load_credentials() -> Option<Credentials> {
-    load_from_env().or_else(load_from_file)
+fn load_credentials(profile: Option<&std::path::Path>) -> Option<Credentials> {
+    match profile {
+        Some(path) => load_from_file([path.to_path_buf()]),
+        None => load_from_env().or_else(|| load_from_file(crate::platform::paths::claude_credential_dirs())),
+    }
 }
 
 fn client_id() -> String {
@@ -186,8 +189,8 @@ async fn refresh(refresh_token: &str) -> Result<(String, Option<String>, i64), S
     Ok((access_token, new_refresh, expires_in))
 }
 
-async fn load_with_auto_refresh() -> Option<Credentials> {
-    let mut creds = load_credentials()?;
+async fn load_with_auto_refresh(profile: Option<&std::path::Path>) -> Option<Credentials> {
+    let mut creds = load_credentials(profile)?;
     let now = chrono::Utc::now().timestamp();
     let Some(refresh_token) = creds.refresh_token.clone().filter(|t| !t.is_empty()) else {
         return Some(creds);
@@ -268,27 +271,36 @@ pub async fn fetch(cfg: &config::Provider) -> ProviderStatus {
 
 async fn fetch_inner(cfg: &config::Provider, include_extras: bool) -> ProviderStatus {
     let name = display_name(cfg);
-    match resolved_source(cfg) {
+    let source = resolved_source(cfg);
+    let profile = if matches!(source, "web" | "api" | "cli") {
+        None
+    } else {
+        match crate::claude_accounts::active_directory() {
+            Ok(profile) => profile,
+            Err(err) => return ProviderStatus::failure(&cfg.id, &name, &err.to_string()),
+        }
+    };
+    match source {
         "web" => fetch_web(cfg, &name).await,
         "api" => fetch_admin_api(cfg, &name).await,
         "cli" => {
             ProviderStatus::failure(&cfg.id, &name, "Nguồn CLI chưa được hỗ trợ trong bản này")
         }
-        "auto" => {
+        "auto" if profile.is_none() => {
             if include_extras {
                 // Self-test path keeps the sequential fallback so a winning
                 // oauth arm still carries its enrichment probes.
-                let status = fetch_oauth(cfg, &name, include_extras).await;
+                let status = fetch_oauth(cfg, &name, include_extras, None).await;
                 if status.error.is_some() {
                     fetch_web(cfg, &name).await
                 } else {
                     status
                 }
             } else {
-                race_sources(fetch_oauth(cfg, &name, false), fetch_web(cfg, &name)).await
+                race_sources(fetch_oauth(cfg, &name, false, None), fetch_web(cfg, &name)).await
             }
         }
-        _ => fetch_oauth(cfg, &name, include_extras).await,
+        _ => fetch_oauth(cfg, &name, include_extras, profile.as_deref()).await,
     }
 }
 
@@ -343,8 +355,10 @@ where
     }
 }
 
-async fn fetch_oauth(cfg: &config::Provider, name: &str, include_extras: bool) -> ProviderStatus {
-    let Some(creds) = load_with_auto_refresh().await else {
+async fn fetch_oauth(
+    cfg: &config::Provider, name: &str, include_extras: bool, profile: Option<&std::path::Path>,
+) -> ProviderStatus {
+    let Some(creds) = load_with_auto_refresh(profile).await else {
         return ProviderStatus::failure(
             &cfg.id,
             name,
@@ -382,7 +396,10 @@ async fn fetch_oauth(cfg: &config::Provider, name: &str, include_extras: bool) -
         creds.subscription_type.as_deref(),
         creds.rate_limit_tier.as_deref(),
     );
-    status.account_label = cfg.account_label.clone();
+    status.account_label = match profile {
+        Some(path) => crate::claude_accounts::label(path),
+        None => cfg.account_label.clone(),
+    };
     status.version = version;
     status.service_status = service.as_ref().map(|(d, _)| d.clone());
     status.service_status_level = service.map(|(_, i)| i);
@@ -426,7 +443,6 @@ const CLAUDE_AI_BASE: &str = "https://claude.ai/api";
 
 /// "web" source — port of the portable subset of `ClaudeWebAPIFetcher.swift`:
 /// organizations lookup + usage windows via a browser `sessionKey` cookie.
-/// Account-info / overage-spend-limit enrichment is intentionally not ported.
 async fn fetch_web(cfg: &config::Provider, name: &str) -> ProviderStatus {
     let cfg_clone = cfg.clone();
     let raw_header = match tauri::async_runtime::spawn_blocking(move || {
@@ -435,14 +451,16 @@ async fn fetch_web(cfg: &config::Provider, name: &str) -> ProviderStatus {
     .await
     {
         Ok(Ok(h)) => h,
-        Ok(Err(e)) => return ProviderStatus::failure(&cfg.id, name, e),
+        Ok(Err(e)) => {
+            return ProviderStatus::failure(&cfg.id, name, claude_web_remediation(&e));
+        }
         Err(_) => return ProviderStatus::failure(&cfg.id, name, "Lỗi nội bộ khi đọc cookie"),
     };
     let Some(session_key) = session_key_from_header(&raw_header) else {
         return ProviderStatus::failure(
             &cfg.id,
             name,
-            "Không tìm thấy session cookie claude.ai trong trình duyệt.",
+            claude_web_remediation("Không tìm thấy session cookie claude.ai."),
         );
     };
 
@@ -454,7 +472,7 @@ async fn fetch_web(cfg: &config::Provider, name: &str) -> ProviderStatus {
             Ok(b) => b,
             Err(e) => return ProviderStatus::failure(&cfg.id, name, e),
         };
-    let Some(org_id) = pick_organization_id(&orgs_body) else {
+    let Some((org_id, org_name)) = pick_organization(&orgs_body) else {
         return ProviderStatus::failure(
             &cfg.id,
             name,
@@ -464,18 +482,13 @@ async fn fetch_web(cfg: &config::Provider, name: &str) -> ProviderStatus {
 
     let usage_url = format!("{CLAUDE_AI_BASE}/organizations/{org_id}/usage");
     let prepaid_url = format!("{CLAUDE_AI_BASE}/organizations/{org_id}/prepaid/credits");
-    let prepaid_request = async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            fetch_web_json(&client, &prepaid_url, &cookie),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-    };
-    let (usage_result, prepaid_body) = futures::join!(
+    let account_url = format!("{CLAUDE_AI_BASE}/account");
+    let overage_url = format!("{CLAUDE_AI_BASE}/organizations/{org_id}/overage_spend_limit");
+    let (usage_result, prepaid_body, account_body, overage_body) = futures::join!(
         fetch_web_json(&client, &usage_url, &cookie),
-        prepaid_request,
+        best_effort_web_json(&client, &prepaid_url, &cookie),
+        best_effort_web_json(&client, &account_url, &cookie),
+        best_effort_web_json(&client, &overage_url, &cookie),
     );
     let usage_body = match usage_result {
         Ok(b) => b,
@@ -488,8 +501,91 @@ async fn fetch_web(cfg: &config::Provider, name: &str) -> ProviderStatus {
         status.credits_remaining = Some(balance.amount);
     }
     status.account_label = cfg.account_label.clone();
+    let mut web = web_account_details(account_body.as_ref(), org_id, org_name);
+    web.spend = overage_body.as_ref().and_then(|body| parse_web_spend(body, "monthly_credit_limit"))
+        .or_else(|| parse_web_spend(&usage_body["extra_usage"], "monthly_limit"));
+    status.claude_web = Some(web);
     status.source_label = Some("Web".to_string());
     status
+}
+
+async fn best_effort_web_json(client: &reqwest::Client, url: &str, cookie: &str) -> Option<Value> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fetch_web_json(client, url, cookie),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebAccountDetails {
+    email: Option<String>,
+    organization: Option<String>,
+    login_method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spend: Option<WebSpend>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct WebSpend {
+    used: f64,
+    limit: f64,
+    currency: String,
+}
+
+fn parse_web_spend(body: &Value, limit_key: &str) -> Option<WebSpend> {
+    if body["is_enabled"].as_bool() != Some(true) {
+        return None;
+    }
+    let currency = nonempty_text(&body["currency"])
+        .filter(|code| code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))?;
+    Some(WebSpend {
+        used: body["used_credits"].as_f64()? / 100.0,
+        limit: body[limit_key].as_f64()? / 100.0,
+        currency: currency.to_ascii_uppercase(),
+    })
+}
+
+fn nonempty_text(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn web_account_details(body: Option<&Value>, id: &str, name: Option<&str>) -> WebAccountDetails {
+    let organization = body
+        .and_then(|body| body["memberships"].as_array())
+        .and_then(|memberships| {
+            memberships
+                .iter()
+                .map(|membership| &membership["organization"])
+                .find(|organization| organization["uuid"].as_str() == Some(id))
+        });
+    let org_name = organization
+        .and_then(|organization| nonempty_text(&organization["name"]))
+        .or(name);
+    let plan = plan_label(
+        organization.and_then(|organization| organization["billing_type"].as_str()),
+        organization.and_then(|organization| organization["rate_limit_tier"].as_str()),
+    );
+    let login_method = if body.is_none() {
+        org_name.filter(|name| !name.eq_ignore_ascii_case("personal")).unwrap_or(&plan).to_owned()
+    } else if plan == "Claude account" {
+        plan
+    } else {
+        format!("Claude {plan}")
+    };
+    WebAccountDetails {
+        email: body.and_then(|body| nonempty_text(&body["email_address"])).map(str::to_owned),
+        organization: org_name.map(str::to_owned),
+        login_method,
+        spend: None,
+    }
+}
+
+fn claude_web_remediation(reason: &str) -> String {
+    format!("{reason} Hãy chọn nguồn OAuth và đăng nhập Claude Code, hoặc chọn Web → Cookie thủ công nếu bạn đã có cookie phiên.")
 }
 
 async fn fetch_web_json(
@@ -530,7 +626,7 @@ fn session_key_from_header(header: &str) -> Option<String> {
 
 /// Pure: picks the org with chat capability, else the first non-API-only
 /// org, else the first org at all. Mirrors `parseOrganizationResponse`.
-fn pick_organization_id(body: &Value) -> Option<String> {
+fn pick_organization(body: &Value) -> Option<(&str, Option<&str>)> {
     let orgs = body.as_array()?;
     let has_chat = |o: &&Value| {
         o.get("capabilities")
@@ -561,11 +657,13 @@ fn pick_organization_id(body: &Value) -> Option<String> {
         .iter()
         .find(has_chat)
         .or_else(|| orgs.iter().find(|o| !is_api_only(o)))
-        .or_else(|| orgs.first());
-    selected?
-        .get("uuid")
-        .and_then(Value::as_str)
-        .map(String::from)
+        .or_else(|| orgs.first())?;
+    Some((selected["uuid"].as_str()?, nonempty_text(&selected["name"])))
+}
+
+#[cfg(test)]
+fn pick_organization_id(body: &Value) -> Option<String> {
+    pick_organization(body).map(|(id, _)| id.to_owned())
 }
 
 struct RateWindow {
@@ -834,6 +932,29 @@ fn plan_label(subscription_type: Option<&str>, rate_limit_tier: Option<&str>) ->
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn web_details_match_the_quota_organization_not_the_first_membership() {
+        let data = json!({"email_address": " demo@example.test ", "memberships": [
+            {"organization": {"uuid": "other", "name": "Other", "billing_type": "team"}},
+            {"organization": {"uuid": "active", "name": " Studio ", "billing_type": "pro"}}
+        ]});
+        let details = web_account_details(Some(&data), "active", Some("Fallback"));
+        assert_eq!(details.email.as_deref(), Some("demo@example.test"));
+        assert_eq!(details.organization.as_deref(), Some("Studio"));
+        assert_eq!(details.login_method, "Claude Pro");
+        let details = web_account_details(None, "active", Some("Fallback"));
+        assert_eq!(details.organization.as_deref(), Some("Fallback"));
+        assert!(details.email.is_none());
+    }
+
+    #[test]
+    fn web_spend_converts_minor_units_only_for_enabled_usage() {
+        let body = json!({"is_enabled": true, "currency": "USD", "used_credits": 525, "monthly_credit_limit": 2000});
+        let spend = parse_web_spend(&body, "monthly_credit_limit").unwrap();
+        assert_eq!((spend.used, spend.limit), (5.25, 20.0));
+        assert!(parse_web_spend(&json!({"is_enabled": false}), "monthly_credit_limit").is_none());
+    }
 
     /// Regression: this file resolved an unset source to "oauth" while
     /// `config.rs` documented the field as `"auto" (default)` and macOS

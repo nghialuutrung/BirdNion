@@ -538,7 +538,7 @@ pub fn global_settings_path() -> PathBuf {
             return PathBuf::from(dir).join("settings.json");
         }
     }
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let home = crate::platform::paths::home_with_env_override().unwrap_or_default();
     home.join(".claude/settings.json")
 }
 

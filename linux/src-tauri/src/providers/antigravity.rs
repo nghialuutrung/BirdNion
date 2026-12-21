@@ -1,11 +1,12 @@
 //! Antigravity IDE local-server quota provider — port of `AntigravityProvider.swift`.
 //!
-//! Detection approach (portable POSIX, matches Swift):
+//! Detection approach on POSIX (matches Swift):
 //!   1. `ps -ax -o pid=,command=` to find a running `language_server` or `agy` process.
 //!   2. Extract `--csrf_token` from the command line.
 //!   3. `lsof -nP -iTCP -sTCP:LISTEN -a -p <pid>` for listening ports.
 //!   4. POST Connect/JSON (Content-Type: application/json, Connect-Protocol-Version: 1,
 //!      X-Codeium-Csrf-Token when non-empty) to the local language server.
+//! Windows uses the executable and TCP listener tables without inspecting command lines.
 //!
 //! Fallback chain (mirrors Swift's `auto` mode): running process → `agy` CLI
 //! warm-spawn (spawn briefly so its embedded localhost server opens a port,
@@ -24,6 +25,7 @@
 use std::fs::File;
 #[cfg(unix)]
 use std::io;
+#[cfg(not(windows))]
 use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
@@ -31,6 +33,7 @@ use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use std::process::Child;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -153,12 +156,12 @@ fn select_terminal_failure(
     account_mismatch.or(cloud_failure).or(oauth_failure)
 }
 
-/// Probe an already-running `language_server`/`agy` process found via `ps`.
+/// Probe an already-running `language_server`/`agy` process.
 /// Returns `None` (not an error) when nothing is running, so callers can fall
 /// through to the next best-effort path.
 async fn fetch_from_running_process(cfg: &config::Provider, name: &str) -> Option<ProviderStatus> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
-    // ps/lsof are blocking subprocess calls; run them off the async executor.
+    // Process and listener discovery runs off the async executor.
     let processes = tauri::async_runtime::spawn_blocking(move || detect_processes(deadline))
         .await
         .ok()?
@@ -351,9 +354,9 @@ fn resolve_agy_binary() -> Option<String> {
             }
         }
     }
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = crate::platform::paths::home_with_env_override().unwrap_or_else(|| "/".into());
     let candidates = [
-        format!("{home}/.local/bin/agy"),
+        home.join(".local/bin/agy").to_string_lossy().into_owned(),
         "/usr/local/bin/agy".to_string(),
     ];
     candidates
@@ -405,6 +408,7 @@ fn fair_deadline(overall_deadline: Instant, remaining_processes: usize) -> Optio
     Some(Instant::now() + remaining / divisor)
 }
 
+#[cfg(not(windows))]
 fn detect_processes(deadline: Instant) -> Result<Vec<ProcessInfo>, String> {
     let timeout = remaining_time(deadline).ok_or_else(|| "probe deadline exceeded".to_string())?;
     let output = run_command("/bin/ps", &["-ax", "-o", "pid=,command="], timeout)?;
@@ -414,7 +418,42 @@ fn detect_processes(deadline: Instant) -> Result<Vec<ProcessInfo>, String> {
         .ok_or_else(|| "notRunning".to_string())
 }
 
+#[cfg(windows)]
+fn detect_processes(deadline: Instant) -> Result<Vec<ProcessInfo>, String> {
+    let processes = crate::platform::process_windows::running_executables(|name| {
+        remaining_time(deadline).is_some() && is_windows_antigravity_exe(name)
+    })
+    .map_err(|err| err.to_string())?
+    .into_iter()
+    .filter(|(_, path)| {
+        path.split(['/', '\\'])
+            .any(|part| part.eq_ignore_ascii_case("antigravity"))
+    })
+    .filter_map(|(pid, _)| i32::try_from(pid).ok())
+    .map(|pid| ProcessInfo {
+        pid,
+        csrf_token: String::new(),
+    })
+    .collect::<Vec<_>>();
+    (!processes.is_empty())
+        .then_some(processes)
+        .ok_or_else(|| "notRunning".to_string())
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_antigravity_exe(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let Some(stem) = name.strip_suffix(".exe") else {
+        return false;
+    };
+    matches!(
+        stem,
+        "agy" | "antigravity-cli" | "antigravity_cli" | "language_server" | "language-server"
+    ) || stem.starts_with("language_server_windows_")
+}
+
 /// Pure: parse every matching `language_server`/`agy` process in `ps` order.
+#[cfg(any(not(windows), test))]
 fn parse_process_list(output: &str) -> Vec<ProcessInfo> {
     let mut processes = Vec::new();
     for raw_line in output.lines() {
@@ -437,10 +476,12 @@ fn parse_process_list(output: &str) -> Vec<ProcessInfo> {
     processes
 }
 
+#[cfg(any(not(windows), test))]
 fn is_antigravity_process(lower: &str) -> bool {
     is_language_server_process(lower) || is_cli_process(lower)
 }
 
+#[cfg(any(not(windows), test))]
 fn is_language_server_process(lower: &str) -> bool {
     let looks_like_language_server = lower
         .split(|c: char| c == '/' || c == '\\' || c.is_whitespace())
@@ -454,6 +495,7 @@ fn is_language_server_process(lower: &str) -> bool {
         && (lower.contains("antigravity") || lower.contains("--app_data_dir"))
 }
 
+#[cfg(any(not(windows), test))]
 fn is_cli_process(lower: &str) -> bool {
     lower
         .split(|c: char| c == '/' || c == '\\' || c.is_whitespace())
@@ -462,6 +504,7 @@ fn is_cli_process(lower: &str) -> bool {
         })
 }
 
+#[cfg(any(not(windows), test))]
 fn extract_flag(flag: &str, command: &str) -> Option<String> {
     let idx = command.find(flag)?;
     let rest = &command[idx + flag.len()..];
@@ -471,6 +514,19 @@ fn extract_flag(flag: &str, command: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
+#[cfg(windows)]
+fn listening_ports(pid: i32, _: Duration) -> Result<Vec<u16>, String> {
+    let mut ports = crate::platform::process_windows::tcp_ipv4_listeners()
+        .map_err(|err| err.to_string())?
+        .into_iter()
+        .filter_map(|(owner, port)| (u32::try_from(pid).ok() == Some(owner)).then_some(port))
+        .collect::<Vec<_>>();
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
+}
+
+#[cfg(not(windows))]
 fn listening_ports(pid: i32, timeout: Duration) -> Result<Vec<u16>, String> {
     let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"]
         .into_iter()
@@ -490,6 +546,7 @@ fn listening_ports(pid: i32, timeout: Duration) -> Result<Vec<u16>, String> {
 }
 
 /// Pure: parse `lsof -nP -iTCP -sTCP:LISTEN` output for listening TCP ports.
+#[cfg(any(not(windows), test))]
 fn parse_listening_ports(output: &str) -> Vec<u16> {
     let mut ports: Vec<u16> = Vec::new();
     for line in output.lines() {
@@ -516,6 +573,7 @@ fn parse_listening_ports(output: &str) -> Vec<u16> {
 
 /// Runs a subprocess with a hard timeout, killing it on expiry. Uses polling
 /// since std::process has no native timeout support (matches kiro.rs).
+#[cfg(not(windows))]
 fn run_command(binary: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut child = Command::new(binary)
         .args(args)
@@ -1159,8 +1217,8 @@ struct AccountQuotaStore {
 }
 
 fn account_quota_store_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::PathBuf::from(home).join(".config/birdnion/antigravity-account-snapshots.json")
+    let home = crate::platform::paths::home_with_env_override().unwrap_or_default();
+    home.join(".config/birdnion/antigravity-account-snapshots.json")
 }
 
 fn load_account_quota_store(path: &std::path::Path) -> AccountQuotaStore {
@@ -1250,8 +1308,8 @@ pub fn stale_account_labels(
 }
 
 fn oauth_store_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::PathBuf::from(home).join(".config/birdnion/antigravity-oauth.json")
+    let home = crate::platform::paths::home_with_env_override().unwrap_or_default();
+    home.join(".config/birdnion/antigravity-oauth.json")
 }
 
 fn load_oauth_store() -> Option<OAuthStore> {
@@ -1600,8 +1658,8 @@ fn non_empty(s: Option<&str>) -> Option<String> {
 /// Refresh token written by an `agy` login. `agy` stores it in the real
 /// `~/.gemini`, so this reads whichever account `agy` is currently signed in.
 fn agy_refresh_token() -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let path = std::path::PathBuf::from(home).join(".gemini/jetski-standalone-oauth-token");
+    let home = crate::platform::paths::home_with_env_override()?;
+    let path = home.join(".gemini/jetski-standalone-oauth-token");
     let contents = std::fs::read_to_string(path).ok()?;
     let json: Value = serde_json::from_str(&contents).ok()?;
     let token = json.get("token")?.get("refresh_token")?.as_str()?.trim();
@@ -1983,6 +2041,16 @@ mod tests {
     #[test]
     fn no_accounts_means_nothing_to_refresh() {
         assert!(stale_account_labels(&[], 0, 900).is_empty());
+    }
+
+    #[test]
+    fn recognizes_windows_antigravity_executable_names() {
+        assert!(is_windows_antigravity_exe(
+            "Language_Server_Windows_x64.exe"
+        ));
+        assert!(is_windows_antigravity_exe("agy.exe"));
+        assert!(!is_windows_antigravity_exe("language_server.cmd"));
+        assert!(!is_windows_antigravity_exe("other-language-server.exe"));
     }
 
     #[test]

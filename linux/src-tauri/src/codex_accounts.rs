@@ -25,6 +25,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::config;
+use crate::platform::atomic_file::{BoundDirectory, DirectoryIdentity};
 use crate::providers::{self, ProviderStatus};
 
 pub const SYSTEM_ID: &str = "system";
@@ -62,8 +63,8 @@ struct ValidatedManagedHome {
 
 struct ValidatedManagedPath {
     canonical_home: PathBuf,
-    root_metadata: std::fs::Metadata,
-    home_metadata: std::fs::Metadata,
+    root_identity: DirectoryIdentity,
+    home_identity: DirectoryIdentity,
 }
 
 struct BoundManagedHome {
@@ -418,12 +419,14 @@ fn bind_existing_role_directory(
     if !before.is_dir() || metadata_is_link_like(&before) {
         return None;
     }
+    let before = BoundDirectory::snapshot_identity(path, &before)?;
     let directory = crate::platform::atomic_file::BoundDirectory::open(path).ok()?;
-    if !directory.matches_metadata(&before) {
+    if directory.identity() != before {
         return None;
     }
     let after = std::fs::symlink_metadata(path).ok()?;
-    (after.is_dir() && !metadata_is_link_like(&after) && directory.matches_metadata(&after))
+    (!metadata_is_link_like(&after)
+        && BoundDirectory::snapshot_identity(path, &after) == Some(before))
         .then_some(directory)
 }
 
@@ -519,8 +522,8 @@ fn managed_home_for_id(id: &str) -> Option<PathBuf> {
 fn bind_managed_home_directory(
     id: &str,
     canonical_home: &Path,
-    expected_root_metadata: &std::fs::Metadata,
-    expected_home_metadata: &std::fs::Metadata,
+    expected_root_identity: DirectoryIdentity,
+    expected_home_identity: DirectoryIdentity,
 ) -> Option<BoundManagedHome> {
     let root = accounts_root_dir()?;
     let expected_home = managed_home_for_id(id)?;
@@ -528,7 +531,7 @@ fn bind_managed_home_directory(
     let root_directory = bind_existing_role_directory(&canonical_root)?;
     let current_root = resolved_path_role(&root)?;
     if !paths_equal_for_role(&current_root, &canonical_root)
-        || !root_directory.matches_metadata(expected_root_metadata)
+        || root_directory.identity() != expected_root_identity
     {
         return None;
     }
@@ -537,8 +540,9 @@ fn bind_managed_home_directory(
     let current_metadata = std::fs::symlink_metadata(&expected_home).ok()?;
     if metadata_is_link_like(&current_metadata)
         || !paths_equal_for_role(&current_home, canonical_home)
-        || !home_directory.matches_metadata(expected_home_metadata)
-        || !home_directory.matches_metadata(&current_metadata)
+        || home_directory.identity() != expected_home_identity
+        || BoundDirectory::snapshot_identity(&expected_home, &current_metadata)
+            != Some(expected_home_identity)
         || !root_directory.child_directory_has_identity(OsStr::new(id), home_directory.identity())
     {
         return None;
@@ -578,8 +582,8 @@ fn validated_active_managed_home_with_hook(
     let bound_home = bind_managed_home_directory(
         &entry.id,
         &validated_path.canonical_home,
-        &validated_path.root_metadata,
-        &validated_path.home_metadata,
+        validated_path.root_identity,
+        validated_path.home_identity,
     )?;
     if !entry_identity_matches_binding(entry, &bound_home) {
         return None;
@@ -751,8 +755,8 @@ fn promote_system_after_staging(after_staging: impl FnOnce()) -> Result<CodexAcc
     let destination_binding = bind_managed_home_directory(
         &id,
         &validated_path.canonical_home,
-        &validated_path.root_metadata,
-        &validated_path.home_metadata,
+        validated_path.root_identity,
+        validated_path.home_identity,
     )
     .ok_or_else(|| "Không thể bind thư mục account Codex mới".to_string())?;
     let destination_outcome =
@@ -832,10 +836,11 @@ fn managed_binding_is_current(id: &str, binding: &BoundManagedHome) -> bool {
     let Some(root) = accounts_root_dir() else {
         return false;
     };
-    let Ok(root_metadata) = std::fs::symlink_metadata(root) else {
+    let Ok(root_metadata) = std::fs::symlink_metadata(&root) else {
         return false;
     };
-    binding.root.matches_metadata(&root_metadata)
+    !metadata_is_link_like(&root_metadata)
+        && BoundDirectory::snapshot_identity(&root, &root_metadata) == Some(binding.root.identity())
         && binding
             .root
             .child_directory_has_identity(OsStr::new(id), binding.home.identity())
@@ -884,8 +889,8 @@ fn remove_with_stage_hook(id: &str, after_metadata_commit: impl FnOnce()) -> Res
             let binding = bind_managed_home_directory(
                 id,
                 &validated_path.canonical_home,
-                &validated_path.root_metadata,
-                &validated_path.home_metadata,
+                validated_path.root_identity,
+                validated_path.home_identity,
             )
             .ok_or_else(|| "Không thể bind thư mục account Codex cần xóa".to_string())?;
             entry_identity_matches_binding(entry, &binding).then_some(binding)
@@ -955,6 +960,8 @@ fn validate_managed_home_with_identity(
     if metadata_is_link_like(&root_metadata) {
         return Err("Từ chối xóa qua thư mục account symlink/reparse point".to_string());
     }
+    let root_identity = BoundDirectory::snapshot_identity(&root, &root_metadata)
+        .ok_or_else(|| "Không thể xác minh thư mục gốc Codex".to_string())?;
     let metadata = match std::fs::symlink_metadata(home) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -963,6 +970,8 @@ fn validate_managed_home_with_identity(
     if metadata_is_link_like(&metadata) {
         return Err("Từ chối xóa Codex account qua symlink/reparse point".to_string());
     }
+    let home_identity = BoundDirectory::snapshot_identity(home, &metadata)
+        .ok_or_else(|| "Không thể xác minh thư mục account Codex".to_string())?;
     let canonical_root = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
     let canonical_home = std::fs::canonicalize(home).map_err(|e| e.to_string())?;
     if canonical_home == canonical_root || !canonical_home.starts_with(&canonical_root) {
@@ -977,8 +986,8 @@ fn validate_managed_home_with_identity(
     }
     Ok(Some(ValidatedManagedPath {
         canonical_home,
-        root_metadata,
-        home_metadata: metadata,
+        root_identity,
+        home_identity,
     }))
 }
 
@@ -1049,8 +1058,8 @@ mod tests {
         let binding = bind_managed_home_directory(
             id,
             &validated.canonical_home,
-            &validated.root_metadata,
-            &validated.home_metadata,
+            validated.root_identity,
+            validated.home_identity,
         )
         .unwrap();
         let (root_device, root_inode) = binding.root.identity_parts();
@@ -1400,6 +1409,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn managed_root_replacement_before_promotion_commit_cannot_retarget_metadata() {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -1570,22 +1580,25 @@ mod tests {
 
         let detached_root = support.join("detached-removal-root");
         let replacement_auth = root.join(id).join(AUTH_FILE_NAME);
+        let mut replaced = false;
         remove_with_stage_hook(id, || {
-            std::fs::rename(&root, &detached_root).unwrap();
+            if let Err(error) = std::fs::rename(&root, &detached_root) {
+                assert!(cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied, "{error}");
+                return;
+            }
             std::fs::create_dir_all(root.join(id)).unwrap();
             std::fs::write(&replacement_auth, b"attacker-credential").unwrap();
+            replaced = true;
         })
         .unwrap();
 
         assert!(managed_accounts().is_empty());
-        assert_eq!(
-            std::fs::read(&replacement_auth).unwrap(),
-            b"attacker-credential"
-        );
-        assert_eq!(
-            std::fs::read_dir(detached_root.join(id)).unwrap().count(),
-            0
-        );
+        if replaced {
+            assert_eq!(std::fs::read(&replacement_auth).unwrap(), b"attacker-credential");
+            assert_eq!(std::fs::read_dir(detached_root.join(id)).unwrap().count(), 0);
+        } else {
+            assert!(!replacement_auth.exists());
+        }
 
         std::env::remove_var("BIRDNION_CONFIG");
         let _ = std::fs::remove_dir_all(base);

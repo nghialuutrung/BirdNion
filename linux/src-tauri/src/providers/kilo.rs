@@ -13,6 +13,7 @@
 use serde_json::Value;
 
 use crate::config;
+use crate::platform::paths::{current_env, user_home_from, Platform};
 use crate::providers::{display_name, shared_client, ProviderStatus, QuotaAllowance, QuotaWindow};
 
 const BASE_URL: &str = "https://app.kilo.ai/api/trpc";
@@ -27,14 +28,15 @@ const OPTIONAL_PROCEDURES: [&str; 1] = ["user.getAutoTopUpPaymentMethod"];
 /// `~/.local/share/kilo/auth.json`; the XDG config variant is kept as a
 /// fallback for CLI builds that use it.
 fn cli_auth_paths() -> Vec<std::path::PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = user_home_from(&current_env(), Platform::current()) else { return Vec::new() };
     let xdg = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{home}/.config"));
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
     vec![
-        std::path::PathBuf::from(&home).join(".local/share/kilo/auth.json"),
-        std::path::PathBuf::from(xdg).join("kilocode/auth.json"),
+        home.join(".local/share/kilo/auth.json"),
+        xdg.join("kilocode/auth.json"),
     ]
 }
 
@@ -119,13 +121,14 @@ pub async fn fetch(cfg: &config::Provider) -> ProviderStatus {
     };
 
     let client = shared_client();
-    let resp = client
+    let mut request = client
         .get(url)
         .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await;
-    let resp = match resp {
+        .header("Accept", "application/json");
+    if let Some(id) = cfg.extra.get("kiloOrgID").and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty()) {
+        request = request.header("X-KILOCODE-ORGANIZATIONID", id);
+    }
+    let resp = match request.send().await {
         Ok(r) => r,
         Err(e) => return ProviderStatus::failure(&cfg.id, &name, format!("Network: {e}")),
     };
@@ -161,6 +164,47 @@ pub async fn fetch(cfg: &config::Provider) -> ProviderStatus {
         Err(e) => return ProviderStatus::failure(&cfg.id, &name, format!("Network: {e}")),
     };
     parse_batch_response(&bytes, &cfg.id, &name, &label)
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Organization {
+    id: String,
+    name: String,
+}
+
+#[tauri::command]
+pub async fn kilo_list_organizations(api_key: Option<String>) -> Result<Vec<Organization>, String> {
+    let cfg = config::Provider { id: "kilo".into(), api_key, ..Default::default() };
+    let (token, _) = resolve_token(&cfg).ok_or("Kilo: API key or CLI sign-in required")?;
+    let url = reqwest::Url::parse_with_params(
+        &format!("{BASE_URL}/user.getOrganizations"),
+        &[("batch", "1"), ("input", r#"{"0":{"json":null}}"#)],
+    ).map_err(|error| error.to_string())?;
+    let body = shared_client().get(url).bearer_auth(token)
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(15))
+        .send().await.map_err(|error| error.to_string())?
+        .error_for_status().map_err(|error| error.to_string())?
+        .json::<Value>().await.map_err(|error| error.to_string())?;
+    parse_organizations(&body)
+}
+
+fn parse_organizations(body: &Value) -> Result<Vec<Organization>, String> {
+    let entries = response_entries(body);
+    let first = entries.as_ref().and_then(|entries| entries.get(&0));
+    if first.and_then(trpc_error).is_some() {
+        return Err("Kilo: organization request failed".into());
+    }
+    let payload = first.and_then(result_payload).unwrap_or(body);
+    let rows = payload.as_array().or_else(|| payload["organizations"].as_array())
+        .ok_or("Kilo: invalid organization response")?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(rows.iter().filter_map(|row| {
+        let id = row["id"].as_str()?.trim();
+        if id.is_empty() || !seen.insert(id) { return None; }
+        let name = row["name"].as_str().map(str::trim).filter(|name| !name.is_empty()).unwrap_or(id);
+        Some(Organization { id: id.into(), name: name.into() })
+    }).collect())
 }
 
 /// Pure tRPC batch response → ProviderStatus (unit-tested).
@@ -543,6 +587,20 @@ fn epoch_to_ts(value: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn organization_list_accepts_batch_and_rest_shapes() {
+        let organizations = serde_json::json!([{"id": "one", "name": " Studio "}, {"id": "two"}, {"id": ""}]);
+        let batch = serde_json::json!([{"result":{"data":{"json": organizations.clone()}}}]);
+        let rest = serde_json::json!({"organizations": organizations});
+        for body in [batch, rest] {
+            let rows = parse_organizations(&body).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].name, "Studio");
+            assert_eq!(rows[1].name, "two");
+        }
+        assert!(parse_organizations(&serde_json::json!([{"error":{"message":"unauthorized"}}])).is_err());
+    }
     use serde_json::json;
 
     #[test]
