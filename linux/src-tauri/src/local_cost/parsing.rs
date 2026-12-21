@@ -8,12 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-/// $HOME as a path, matching the other scanners' env contract.
-pub fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-}
+pub use crate::platform::paths::home_with_env_override as home;
 
 /// Epoch unit by magnitude: seconds (<1e11), milliseconds (<1e14),
 /// microseconds (<1e17), otherwise nanoseconds (OTel timeUnixNano).

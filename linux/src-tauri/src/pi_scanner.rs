@@ -104,11 +104,7 @@ pub fn discover_session_root() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let home = std::env::var("HOME").ok()?;
-    let p = PathBuf::from(home)
-        .join(".pi")
-        .join("agent")
-        .join("sessions");
+    let p = crate::platform::paths::home_with_env_override()?.join(".pi/agent/sessions");
     if p.is_dir() {
         Some(p)
     } else {
@@ -397,7 +393,8 @@ mod tests {
 
     #[test]
     fn test_pi_project_identity_from_cwd() {
-        let identity = ProjectIdentity::from_cwd(Some("/Users/test/projects/beta")).unwrap();
+        let cwd = if cfg!(windows) { "C:/Users/test/projects/beta" } else { "/Users/test/projects/beta" };
+        let identity = ProjectIdentity::from_cwd(Some(cwd)).unwrap();
         assert_eq!(identity.display_name, "beta");
         assert!(identity.label_is_verified);
         assert_eq!(identity.key.len(), 64);

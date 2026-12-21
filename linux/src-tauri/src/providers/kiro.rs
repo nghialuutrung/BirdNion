@@ -152,12 +152,12 @@ fn not_logged_in(id: &str, name: &str) -> ProviderStatus {
 /// Homebrew, `/usr/local/bin`) so tray apps without a login-shell PATH still
 /// find the binary. Skip IDE launchers that resolve under `Kiro.app`.
 fn resolve_binary() -> Option<String> {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = crate::platform::paths::home_with_env_override().unwrap_or_else(|| "/".into());
     let mut dirs: Vec<String> = Vec::new();
     if let Ok(path_env) = std::env::var("PATH") {
         dirs.extend(path_env.split(':').map(String::from));
     }
-    dirs.push(format!("{home}/.local/bin"));
+    dirs.push(home.join(".local/bin").to_string_lossy().into_owned());
     dirs.push("/opt/homebrew/bin".into());
     dirs.push("/usr/local/bin".into());
     dirs.push("/usr/bin".into());

@@ -94,14 +94,13 @@ impl ProjectIdentity {
 /// Discover all session roots for OMP (default + named profiles + XDG).
 pub fn discover_session_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    let home = std::env::var("HOME").unwrap_or_default();
-    if home.is_empty() {
+    let Some(home) = crate::platform::paths::home_with_env_override() else {
         return roots;
-    }
+    };
 
     let base_dir = std::env::var("PI_CONFIG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(&home).join(".omp"));
+        .unwrap_or_else(|_| home.join(".omp"));
 
     // 1. Default session directory
     let default_sessions = std::env::var("PI_CODING_AGENT_DIR")
@@ -430,7 +429,8 @@ mod tests {
 
     #[test]
     fn test_project_identity_from_cwd() {
-        let identity = ProjectIdentity::from_cwd(Some("/Users/test/projects/alpha")).unwrap();
+        let cwd = if cfg!(windows) { "C:/Users/test/projects/alpha" } else { "/Users/test/projects/alpha" };
+        let identity = ProjectIdentity::from_cwd(Some(cwd)).unwrap();
         assert_eq!(identity.display_name, "alpha");
         assert!(identity.label_is_verified);
         assert_eq!(identity.key.len(), 64);

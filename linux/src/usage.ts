@@ -4,6 +4,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { t } from "./i18n.ts";
+import { formatDisplayCost } from "./currency.ts";
 
 export type DailyModel = { name: string; usd: number; tokens: number };
 export type DailyUsage = { date: string; usd: number; tokens: number; models: DailyModel[] };
@@ -574,15 +575,12 @@ export function monthlyForecast(
 }
 
 export function usd(amount: number): string {
-  if (amount >= 1000) {
-    return "$" + amount.toLocaleString("en-US", { maximumFractionDigits: 0 });
-  }
-  return "$" + amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return formatDisplayCost(amount);
 }
 
 /** USD làm tròn nguyên — dùng cho hàng stats gọn dưới biểu đồ. */
 export function usdWhole(amount: number): string {
-  return "$" + amount.toLocaleString("en-US", { maximumFractionDigits: 0 });
+  return formatDisplayCost(amount, true);
 }
 
 export function tokens(n: number): string {

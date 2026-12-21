@@ -8,7 +8,9 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
+import { CURRENCY_EVENT } from "./currency";
 import { t } from "./i18n";
+import { initTheme } from "./theme";
 import { logoMark } from "./logos";
 import {
   USAGE_SOURCE_IDS, combinedDaySourceUsage, isKiroSyntheticAggregate,
@@ -24,6 +26,8 @@ import {
 } from "./quota-agenda-panel";
 
 export const PANEL_PAYLOAD_EVENT = "birdnion-panel-payload";
+
+initTheme();
 
 export type PanelPayload =
   | { kind: "day"; pinned: boolean; day: CombinedDay; windowUsd: number; windowLabel: string }
@@ -615,7 +619,9 @@ function heatLevel(tokenCount: number, max: number): number {
   return 4;
 }
 
+let currentPayload: PanelPayload | undefined;
 function render(payload: PanelPayload): void {
+  currentPayload = payload;
   const root = document.getElementById("panel");
   if (!root) return;
   root.textContent = "";
@@ -654,6 +660,7 @@ if (panelRoot && typeof ResizeObserver !== "undefined") {
 }
 
 void listen<PanelPayload>(PANEL_PAYLOAD_EVENT, (event) => render(event.payload));
+void listen(CURRENCY_EVENT, () => { if (currentPayload) render(currentPayload); });
 
 // Payload đầu tiên được nhét sẵn khi cửa sổ mở (tránh nháy trống).
 const seeded = (window as unknown as { __BIRDNION_PANEL__?: PanelPayload }).__BIRDNION_PANEL__;

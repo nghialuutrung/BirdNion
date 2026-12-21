@@ -61,6 +61,16 @@ pub fn user_home_from(env: &EnvMap, platform: Platform) -> Option<PathBuf> {
     }
 }
 
+pub fn home_with_env_override_from(env: &EnvMap, platform: Platform) -> Option<PathBuf> {
+    platform_env(env, "HOME", platform)
+        .map(PathBuf::from)
+        .or_else(|| user_home_from(env, platform))
+}
+
+pub fn home_with_env_override() -> Option<PathBuf> {
+    home_with_env_override_from(&current_env(), Platform::current())
+}
+
 pub fn app_config_root_from(env: &EnvMap, platform: Platform) -> Option<PathBuf> {
     match platform {
         Platform::Unix => platform_env(env, "XDG_CONFIG_HOME", platform)
@@ -187,6 +197,25 @@ pub fn grok_home_from(env: &EnvMap, platform: Platform) -> Option<PathBuf> {
 
 pub fn codex_home() -> Option<PathBuf> {
     codex_home_from(&current_env(), Platform::current())
+}
+
+pub(crate) fn claude_project_roots_from(env: &EnvMap, platform: Platform) -> Vec<PathBuf> {
+    claude_config_dirs_from(env, platform)
+        .into_iter()
+        .map(|path| {
+            if is_projects_dir(&path, platform) {
+                path
+            } else {
+                path.join("projects")
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn codex_session_roots_from(env: &EnvMap, platform: Platform) -> Vec<PathBuf> {
+    codex_home_from(env, platform)
+        .map(|home| vec![home.join("sessions"), home.join("archived_sessions")])
+        .unwrap_or_default()
 }
 
 pub fn grok_home() -> Option<PathBuf> {

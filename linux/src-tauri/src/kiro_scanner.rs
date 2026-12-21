@@ -148,19 +148,13 @@ struct SessionPoint {
 /// fabricated numbers) when `$HOME` is unset or no storage generation is
 /// readable.
 pub fn scan_kiro_usage(now: DateTime<Local>) -> KiroUsageScan {
-    let Ok(home) = std::env::var("HOME") else {
+    let Some(home) = crate::platform::paths::home_with_env_override() else {
         return KiroUsageScan {
             usage: UsageReport::default(),
             completed: false,
         };
     };
-    if home.trim().is_empty() {
-        return KiroUsageScan {
-            usage: UsageReport::default(),
-            completed: false,
-        };
-    }
-    scan_kiro_usage_at(Path::new(&home), now)
+    scan_kiro_usage_at(&home, now)
 }
 
 /// Path-injectable core scan — unit-testable without touching real `$HOME`.
@@ -666,11 +660,11 @@ fn cli_db_path_with_xdg(home: &Path, xdg_data_home: Option<&Path>) -> PathBuf {
 #[derive(Clone)]
 struct SqliteFileSnapshot {
     role: SqliteFileRole,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     path: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     device: u64,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     inode: u64,
 }
 
@@ -686,11 +680,11 @@ impl SqliteFileSnapshot {
         if self.role != other.role {
             return false;
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.device == other.device && self.inode == other.inode
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             self.path == other.path
         }
@@ -714,6 +708,13 @@ impl SqliteStorageSnapshot {
 fn sqlite_storage_snapshot(db_path: &Path) -> Option<SqliteStorageSnapshot> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
+    #[cfg(windows)]
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
 
     let mut paths = vec![(SqliteFileRole::Database, db_path.to_path_buf())];
     for (role, suffix) in [(SqliteFileRole::Wal, "-wal"), (SqliteFileRole::Shm, "-shm")] {
@@ -725,26 +726,59 @@ fn sqlite_storage_snapshot(db_path: &Path) -> Option<SqliteStorageSnapshot> {
     let mut total = 0_u64;
     let mut files = Vec::with_capacity(paths.len());
     for (index, (role, path)) in paths.iter().enumerate() {
+        #[cfg(not(windows))]
         let metadata = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if index > 0 && error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
+        #[cfg(not(windows))]
         if !metadata.file_type().is_file() {
             return None;
         }
-        let Some(next) = total.checked_add(metadata.len()) else {
+        #[cfg(unix)]
+        let (device, inode) = (metadata.dev(), metadata.ino());
+        #[cfg(not(windows))]
+        let size = metadata.len();
+        #[cfg(windows)]
+        let (device, inode, size) = {
+            let file = match std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(error) if index > 0 && error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: the handle is live and the output structure is writable.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+                || info.dwFileAttributes
+                    & (FILE_ATTRIBUTE_REPARSE_POINT
+                        | windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY)
+                    != 0
+            {
+                return None;
+            }
+            (
+                u64::from(info.dwVolumeSerialNumber),
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+                (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+            )
+        };
+        let Some(next) = total.checked_add(size) else {
             return None;
         };
         total = next;
         files.push(SqliteFileSnapshot {
             role: *role,
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             path: path.clone(),
-            #[cfg(unix)]
-            device: metadata.dev(),
-            #[cfg(unix)]
-            inode: metadata.ino(),
+            #[cfg(any(unix, windows))]
+            device,
+            #[cfg(any(unix, windows))]
+            inode,
         });
     }
     Some(SqliteStorageSnapshot { files, total })

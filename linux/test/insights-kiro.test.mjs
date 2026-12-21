@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 
 function deferred() {
   let resolve;
@@ -10,16 +11,21 @@ function deferred() {
 async function loadInsightsModule() {
   const { createServer } = await import("vite");
   const server = await createServer({
-    root: new URL("..", import.meta.url).pathname,
+    root: fileURLToPath(new URL("..", import.meta.url)),
     configFile: false,
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
     appType: "custom",
     optimizeDeps: { noDiscovery: true },
   });
-  return {
-    module: await server.ssrLoadModule("/src/insights-pane.ts"),
-    close: () => server.close(),
-  };
+  try {
+    return {
+      module: await server.ssrLoadModule("/src/insights-pane.ts"),
+      close: () => server.close(),
+    };
+  } catch (error) {
+    await server.close();
+    throw error;
+  }
 }
 
 test("Insights renders canonical labels for all six local cost sources", async () => {

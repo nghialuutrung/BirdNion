@@ -5,7 +5,7 @@ pub mod executable;
 pub mod paths;
 pub mod process;
 #[cfg(windows)]
-mod process_windows;
+pub(crate) mod process_windows;
 
 #[cfg(test)]
 mod path_contract_tests {
@@ -215,6 +215,32 @@ mod path_contract_tests {
             Some(PathBuf::from(r"D:\Codex"))
         );
         assert_eq!(platform_env(&values, "PATH", Platform::Unix), None);
+    }
+
+    #[test]
+    fn windows_cli_log_roots_follow_the_cli_home_and_overrides() {
+        let user = r"C:\Users\Bảo Ngọc";
+        let values = env(&[("UserProfile", user)]);
+        assert_eq!(
+            claude_project_roots_from(&values, Platform::Windows),
+            [PathBuf::from(user).join(".claude").join("projects")]
+        );
+        assert_eq!(
+            codex_session_roots_from(&values, Platform::Windows),
+            ["sessions", "archived_sessions"]
+                .map(|leaf| PathBuf::from(user).join(".codex").join(leaf))
+        );
+        let projects = r"D:\Agent Logs\Claude\Projects";
+        let codex = r"D:\Agent Logs\Codex";
+        let overrides = env(&[("claude_config_dir", projects), ("codeX_home", codex)]);
+        assert_eq!(
+            claude_project_roots_from(&overrides, Platform::Windows),
+            [PathBuf::from(projects)]
+        );
+        assert_eq!(
+            codex_session_roots_from(&overrides, Platform::Windows),
+            ["sessions", "archived_sessions"].map(|leaf| PathBuf::from(codex).join(leaf))
+        );
     }
 
     #[test]

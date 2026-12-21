@@ -93,15 +93,13 @@ pub struct ProviderStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_web: Option<claude::WebAccountDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub credits_remaining: Option<f64>,
     /// Codex manual rate-limit reset credits (best-effort OAuth side channel).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_credits_available: Option<i32>,
-    /// Codex web-dashboard extras (best-effort cookie enrichment) — port of
-    /// `CodexWebExtras`. `code_review_remaining_percent` is intentionally
-    /// never populated on Linux: Swift parses it from a *rendered* dashboard
-    /// page via regex-over-DOM (WKWebView), which has no headless/JSON
-    /// equivalent here.
+    /// Codex web-dashboard extras, when supplied by the quota response.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_in_email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

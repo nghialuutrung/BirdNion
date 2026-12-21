@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
@@ -207,13 +208,12 @@ impl IncrementalState {
         }
         let mut discovery = VecDeque::new();
         for (slot, root) in roots.iter().enumerate() {
-            let Ok(meta) = std::fs::metadata(root) else {
+            let Ok((meta, (dev, inode))) = scan_metadata(root, true) else {
                 continue;
             };
             if !meta.is_dir() {
                 continue;
             }
-            let (dev, inode) = identity(&meta);
             discovery.push_back(DirectoryCursor {
                 root_slot: slot as u8,
                 dirs: Vec::new(),
@@ -344,11 +344,11 @@ impl IncrementalState {
                 .dirs
                 .iter()
                 .fold(root.clone(), |p, n| p.join(n.to_string()));
-            let Ok(meta) = std::fs::metadata(&dir) else {
+            let Ok((meta, identity)) = scan_metadata(&dir, true) else {
                 self.phase = Phase::Failed(Failure::DirectoryChanged);
                 break;
             };
-            if identity(&meta) != (cursor.dev, cursor.inode) {
+            if identity != (cursor.dev, cursor.inode) {
                 self.phase = Phase::Failed(Failure::DirectoryChanged);
                 break;
             }
@@ -365,24 +365,30 @@ impl IncrementalState {
             };
             let mut exhausted = false;
             while entries < MAX_DISCOVERY_ENTRIES && started.elapsed() < MAX_PASS_TIME {
-                let Some((cookie, name, path)) = reader.next() else {
-                    exhausted = true;
-                    break;
+                let (cookie, name, path) = match reader.next() {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => {
+                        exhausted = true;
+                        break;
+                    }
+                    Err(_) => {
+                        self.phase = Phase::Failed(Failure::DirectoryChanged);
+                        break;
+                    }
                 };
                 cursor.next_cookie = reader.cookie();
                 entries += 1;
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                let Ok((meta, (entry_dev, entry_inode))) = scan_metadata(&path, false) else {
                     self.phase = Phase::Failed(Failure::DirectoryChanged);
                     break;
                 };
-                let (entry_dev, entry_inode) = identity(&meta);
                 cursor.last_entry = Some(DirectoryEntryAnchor {
                     entry_cookie: cookie,
                     name_hash: digest(&[b"codex-directory-entry-v1", name.as_bytes()]),
                     dev: entry_dev,
                     inode: entry_inode,
                 });
-                if meta.file_type().is_symlink() {
+                if is_link(&meta) {
                     continue;
                 }
                 if meta.is_dir() {
@@ -394,12 +400,11 @@ impl IncrementalState {
                     }
                     let mut dirs = cursor.dirs.clone();
                     dirs.push(name);
-                    let (dev, inode) = identity(&meta);
                     self.discovery.push_back(DirectoryCursor {
                         root_slot: cursor.root_slot,
                         dirs,
-                        dev,
-                        inode,
+                        dev: entry_dev,
+                        inode: entry_inode,
                         mtime_ns: mtime_ns(&meta),
                         next_cookie: 0,
                         last_entry: None,
@@ -449,8 +454,8 @@ impl IncrementalState {
             if matches!(self.phase, Phase::Failed(_)) {
                 break;
             }
-            let unchanged = std::fs::metadata(&dir).is_ok_and(|meta| {
-                identity(&meta) == (cursor.dev, cursor.inode) && mtime_ns(&meta) == cursor.mtime_ns
+            let unchanged = scan_metadata(&dir, true).is_ok_and(|(meta, identity)| {
+                identity == (cursor.dev, cursor.inode) && mtime_ns(&meta) == cursor.mtime_ns
             });
             if !unchanged {
                 self.phase = Phase::Failed(Failure::DirectoryChanged);
@@ -471,9 +476,8 @@ impl IncrementalState {
                     .dirs
                     .iter()
                     .fold(root.clone(), |path, part| path.join(part));
-                std::fs::metadata(dir).is_ok_and(|meta| {
-                    identity(&meta) == (cursor.dev, cursor.inode)
-                        && mtime_ns(&meta) == cursor.mtime_ns
+                scan_metadata(&dir, true).is_ok_and(|(meta, identity)| {
+                    identity == (cursor.dev, cursor.inode) && mtime_ns(&meta) == cursor.mtime_ns
                 })
             });
             if !inventory_unchanged {
@@ -796,7 +800,7 @@ fn parse_quantum(
     let (path, _) = resolve_file(&work.frozen, roots)?;
     let mut file = open_nofollow(&path)?;
     let meta = file.metadata().map_err(|_| Failure::FileUnavailable)?;
-    let (dev, inode) = identity(&meta);
+    let (dev, inode) = file_identity(&file, &meta).map_err(|_| Failure::FileUnavailable)?;
     if (dev, inode) != (work.frozen.dev, work.frozen.inode) {
         return Err(Failure::FileReplaced);
     }
@@ -1050,8 +1054,8 @@ fn resolve_file(frozen: &FrozenFile, roots: &[PathBuf]) -> Result<(PathBuf, Meta
         .dirs
         .iter()
         .fold(root.clone(), |p, n| p.join(n.to_string()));
-    let dir_meta = std::fs::metadata(&dir).map_err(|_| Failure::DirectoryChanged)?;
-    if identity(&dir_meta) != (frozen.dir_dev, frozen.dir_inode) {
+    let (_, identity) = scan_metadata(&dir, true).map_err(|_| Failure::DirectoryChanged)?;
+    if identity != (frozen.dir_dev, frozen.dir_inode) {
         return Err(Failure::DirectoryChanged);
     }
     let path = resolve_entry(
@@ -1087,12 +1091,12 @@ fn resume_directory(dir: &Path, cursor: &DirectoryCursor) -> Result<CookieDir, F
         if started.elapsed() >= MAX_PASS_TIME {
             break;
         }
-        let Some((_, name, path)) = fallback.next() else {
+        let Some((_, name, path)) = fallback.next().map_err(|_| Failure::DirectoryChanged)? else {
             break;
         };
-        let meta = std::fs::symlink_metadata(path).map_err(|_| Failure::DirectoryChanged)?;
+        let (_, identity) = scan_metadata(&path, false).map_err(|_| Failure::DirectoryChanged)?;
         if digest(&[b"codex-directory-entry-v1", name.as_bytes()]) == anchor.name_hash
-            && identity(&meta) == (anchor.dev, anchor.inode)
+            && identity == (anchor.dev, anchor.inode)
         {
             return Ok(fallback);
         }
@@ -1118,11 +1122,11 @@ fn resolve_entry(
         if started.elapsed() >= MAX_PASS_TIME {
             break;
         }
-        let Some((_, name, path)) = fallback.next() else {
+        let Some((_, name, path)) = fallback.next().map_err(|_| Failure::FileUnavailable)? else {
             break;
         };
-        let meta = std::fs::symlink_metadata(&path).map_err(|_| Failure::FileUnavailable)?;
-        if digest(&[domain, name.as_bytes()]) == name_hash && identity(&meta) == (dev, inode) {
+        let (_, identity) = scan_metadata(&path, false).map_err(|_| Failure::FileUnavailable)?;
+        if digest(&[domain, name.as_bytes()]) == name_hash && identity == (dev, inode) {
             return Ok(path);
         }
     }
@@ -1146,12 +1150,12 @@ fn matching_next(
     dev: u64,
     inode: u64,
 ) -> Result<Option<PathBuf>, Failure> {
-    let Some((_, name, path)) = reader.next() else {
+    let Some((_, name, path)) = reader.next().map_err(|_| Failure::FileUnavailable)? else {
         return Ok(None);
     };
-    let meta = std::fs::symlink_metadata(&path).map_err(|_| Failure::FileUnavailable)?;
+    let (_, identity) = scan_metadata(&path, false).map_err(|_| Failure::FileUnavailable)?;
     Ok(
-        (digest(&[domain, name.as_bytes()]) == name_hash && identity(&meta) == (dev, inode))
+        (digest(&[domain, name.as_bytes()]) == name_hash && identity == (dev, inode))
             .then_some(path),
     )
 }
@@ -1179,6 +1183,7 @@ fn content_anchor_from_file(file: &mut File, eof: u64) -> Result<String, Failure
     Ok(hex::encode(hasher.finalize()))
 }
 
+#[cfg(unix)]
 fn open_nofollow(path: &Path) -> Result<File, Failure> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -1188,6 +1193,24 @@ fn open_nofollow(path: &Path) -> Result<File, Failure> {
         .map_err(|_| Failure::FileUnavailable)
 }
 
+#[cfg(windows)]
+fn open_nofollow(path: &Path) -> Result<File, Failure> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| Failure::FileUnavailable)?;
+    let meta = file.metadata().map_err(|_| Failure::FileUnavailable)?;
+    if is_link(&meta) || !meta.is_file() {
+        return Err(Failure::FileUnavailable);
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
 struct CookieDir {
     raw: *mut libc::DIR,
     base: PathBuf,
@@ -1197,6 +1220,7 @@ struct CookieDir {
     skip_remaining: i64,
 }
 
+#[cfg(unix)]
 impl CookieDir {
     fn open(path: &Path, cookie: i64) -> std::io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
@@ -1231,13 +1255,13 @@ impl CookieDir {
         }
     }
 
-    fn next(&mut self) -> Option<(i64, String, PathBuf)> {
+    fn next(&mut self) -> std::io::Result<Option<(i64, String, PathBuf)>> {
         loop {
             #[cfg(not(target_os = "macos"))]
             let cookie = self.cookie();
             let entry = unsafe { libc::readdir(self.raw) };
             if entry.is_null() {
-                return None;
+                return Ok(None);
             }
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }
                 .to_string_lossy()
@@ -1256,14 +1280,54 @@ impl CookieDir {
                 self.logical_position += 1;
                 value
             };
-            return Some((cookie, name.clone(), self.base.join(name)));
+            return Ok(Some((cookie, name.clone(), self.base.join(name))));
         }
     }
 }
 
+#[cfg(unix)]
 impl Drop for CookieDir {
     fn drop(&mut self) {
         unsafe { libc::closedir(self.raw) };
+    }
+}
+
+#[cfg(windows)]
+struct CookieDir {
+    entries: std::fs::ReadDir,
+    position: i64,
+}
+
+#[cfg(windows)]
+impl CookieDir {
+    fn open(path: &Path, cookie: i64) -> std::io::Result<Self> {
+        let mut entries = std::fs::read_dir(path)?;
+        for _ in 0..cookie {
+            if entries.next().transpose()?.is_none() {
+                break;
+            }
+        }
+        Ok(Self {
+            entries,
+            position: cookie,
+        })
+    }
+
+    fn cookie(&self) -> i64 {
+        self.position
+    }
+
+    fn next(&mut self) -> std::io::Result<Option<(i64, String, PathBuf)>> {
+        let Some(entry) = self.entries.next().transpose()? else {
+            return Ok(None);
+        };
+        let position = self.position;
+        self.position += 1;
+        Ok(Some((
+            position,
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        )))
     }
 }
 
@@ -1365,14 +1429,88 @@ fn pass(phase: &Phase, entries: usize, bytes: usize) -> PassResult {
 }
 
 #[cfg(unix)]
-fn identity(meta: &Metadata) -> (u64, u64) {
+fn scan_metadata(path: &Path, follow: bool) -> std::io::Result<(Metadata, (u64, u64))> {
+    let meta = if follow {
+        std::fs::metadata(path)?
+    } else {
+        std::fs::symlink_metadata(path)?
+    };
+    let identity = unix_identity(&meta);
+    Ok((meta, identity))
+}
+
+#[cfg(windows)]
+fn scan_metadata(path: &Path, follow: bool) -> std::io::Result<(Metadata, (u64, u64))> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    let flags = FILE_FLAG_BACKUP_SEMANTICS
+        | if follow {
+            0
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(flags)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let identity = file_identity(&file, &meta)?;
+    Ok((meta, identity))
+}
+
+#[cfg(unix)]
+fn unix_identity(meta: &Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
 }
+
+#[cfg(unix)]
+fn file_identity(_file: &File, meta: &Metadata) -> std::io::Result<(u64, u64)> {
+    Ok(unix_identity(meta))
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File, _meta: &Metadata) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+#[cfg(unix)]
+fn is_link(meta: &Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+#[cfg(windows)]
+fn is_link(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 #[cfg(unix)]
 fn mtime_ns(meta: &Metadata) -> i128 {
     use std::os::unix::fs::MetadataExt;
     meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128
+}
+
+#[cfg(windows)]
+fn mtime_ns(meta: &Metadata) -> i128 {
+    use std::os::windows::fs::MetadataExt;
+
+    (i128::from(meta.last_write_time()) - 116_444_736_000_000_000) * 100
 }
 
 #[cfg(test)]
@@ -1384,6 +1522,26 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_identity_distinguishes_replacement_at_the_same_path() {
+        let root = temp();
+        let path = root.join("rollout-a.jsonl");
+        fs::write(&path, b"original").unwrap();
+        let file = open_nofollow(&path).unwrap();
+        let identity = file_identity(&file, &file.metadata().unwrap()).unwrap();
+        assert_eq!(scan_metadata(&path, false).unwrap().1, identity);
+
+        fs::rename(&path, root.join("previous.jsonl")).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        assert_ne!(scan_metadata(&path, false).unwrap().1, identity);
+        assert_eq!(
+            file_identity(&file, &file.metadata().unwrap()).unwrap(),
+            identity
+        );
+        drop(file);
+        fs::remove_dir_all(root).unwrap();
+    }
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     fn temp() -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -1473,7 +1631,7 @@ mod tests {
         finish_discovery(&mut template, std::slice::from_ref(&root));
         let mut state = discover(2, std::slice::from_ref(&root), None).unwrap();
         state.files = vec![template.files[0].clone(); 32_768];
-        state.discover_inner(std::slice::from_ref(&root), None);
+        finish_discovery(&mut state, std::slice::from_ref(&root));
         assert_eq!(state.phase, Phase::Complete);
         assert_eq!(state.files.len(), 32_769);
         fs::remove_dir_all(root).unwrap();
@@ -1850,11 +2008,16 @@ mod tests {
 
     #[test]
     fn task_started_and_project_conflict_keep_ordered_safe_records() {
+        let (alpha, beta) = if cfg!(windows) {
+            ("C:/work/alpha", "C:/work/beta")
+        } else {
+            ("/work/alpha", "/work/beta")
+        };
         let mut parsed = ParsedFile::default();
         parse_value(
             &mut parsed,
             &serde_json::json!({"type":"session_meta","payload":{
-            "id":"session-private","timestamp":"2026-09-01T00:00:00Z","cwd":"/work/alpha"}}),
+            "id":"session-private","timestamp":"2026-09-01T00:00:00Z","cwd":alpha}}),
         )
         .unwrap();
         parse_value(
@@ -1871,7 +2034,7 @@ mod tests {
         parse_value(
             &mut parsed,
             &serde_json::json!({"type":"session_meta","payload":{
-            "id":"session-private","timestamp":"2026-09-01T00:00:00Z","cwd":"/work/beta"}}),
+            "id":"session-private","timestamp":"2026-09-01T00:00:00Z","cwd":beta}}),
         )
         .unwrap();
         assert!(matches!(parsed.records[1], SafeRecord::CurrentTurn(_)));
@@ -1891,7 +2054,8 @@ mod tests {
         let json = serde_json::to_string(&parsed).unwrap();
         assert!(!json.contains("session-private"));
         assert!(!json.contains("turn-private"));
-        assert!(!json.contains("/work/"));
+        assert!(!json.contains(alpha));
+        assert!(!json.contains(beta));
     }
 
     #[test]

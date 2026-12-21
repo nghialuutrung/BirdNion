@@ -2,12 +2,31 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "BirdNion",
   "identifier": "com.local.birdnion.windows",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "BirdNion",
+        "width": 420,
+        "height": 480,
+        "minWidth": 420,
+        "maxWidth": 444,
+        "minHeight": 200,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
+      }
+    ]
+  },
   "bundle": {
     "targets": "nsis",
     "icon": [
       "icons/icon.ico"
     ],
-    "resources": [],
+    "resources": [
+      "binaries/cliproxyapi.exe"
+    ],
     "shortDescription": "AI provider usage and cost tracker",
     "windows": {
       "webviewInstallMode": {

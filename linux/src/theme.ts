@@ -3,6 +3,7 @@
 // (`appearance` field) for cross-session durability with the Rust config.
 
 import { invoke } from "@tauri-apps/api/core";
+import { emit, listen } from "@tauri-apps/api/event";
 import { saveRevisionedSettings, type RevisionedSettings } from "./settings-persistence";
 
 const APPEARANCE_KEY = "birdnion.appearance";
@@ -20,6 +21,7 @@ export function setAppearance(mode: Appearance): void {
   localStorage.setItem(APPEARANCE_KEY, mode);
   applyTheme();
   window.dispatchEvent(new CustomEvent("birdnion-appearance-changed", { detail: mode }));
+  void emit("birdnion-appearance-changed", mode).catch(() => {});
   // Best-effort persist into shared settings.json (does not block UI).
   void persistAppearanceToConfig(mode);
 }
@@ -69,6 +71,11 @@ export function initTheme(): void {
   window.addEventListener("storage", (e) => {
     if (e.key === APPEARANCE_KEY) applyTheme();
   });
+  void listen<Appearance>("birdnion-appearance-changed", ({ payload }) => {
+    if (payload !== "light" && payload !== "dark" && payload !== "auto") return;
+    localStorage.setItem(APPEARANCE_KEY, payload);
+    applyTheme();
+  }).catch(() => {});
 
   // Hydrate from settings.json if present (wins over default auto only when set).
   void hydrateFromConfig();

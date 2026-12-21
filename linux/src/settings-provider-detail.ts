@@ -21,6 +21,7 @@ import {
 } from "./settings-about";
 import { trayVisibilityToggle, regionSelect, claudeSourceSelect } from "./settings-provider-row";
 import { claudeCodeSettingsSection } from "./claude-code-settings";
+import { claudeAccountsCard } from "./claude-accounts";
 import { copilotAccountsSection } from "./settings-copilot-login";
 import { codexAccountsSection } from "./settings-codex-accounts";
 import { freemodelAccountsSection } from "./settings-freemodel-accounts";
@@ -92,6 +93,8 @@ export type ProviderCfg = {
   source?: string | null;
   /** Devin organization override (macOS `Provider.devinOrganization`). */
   devinOrganization?: string | null;
+  kiloOrgID?: string | null;
+  kiloOrgName?: string | null;
   /** Derived Codex record for this preset (macOS `Provider.codexProfileID`). */
   codexProfileID?: string | null;
   /** Last selected AI Coding agent (macOS `Provider.preferredAgent`). */
@@ -255,8 +258,17 @@ export function detailInfoGrid(id: string, enabled: boolean, st: ProviderStatus 
   if (st?.planName) body.append(infoRow(t("provider.planName"), st.planName));
   const account = isHidePersonalInfo() ? null : (st?.accountLabel || st?.signedInEmail);
   if (account) body.append(infoRow(t("provider.account"), account));
+  const claudeWeb = id === "claude" ? st?.claudeWeb : undefined;
+  if (claudeWeb && !isHidePersonalInfo()) {
+    if (claudeWeb.email && claudeWeb.email !== account) body.append(infoRow(t("provider.email"), claudeWeb.email));
+    if (claudeWeb.organization) body.append(infoRow(t("provider.organization"), claudeWeb.organization));
+    if (claudeWeb.loginMethod) body.append(infoRow(t("provider.login"), claudeWeb.loginMethod));
+  }
   if (id === "codex" && st?.resetCreditsAvailable !== undefined) {
     body.append(infoRow(t("providerResetCredits"), String(st.resetCreditsAvailable)));
+  }
+  if (id === "codex" && st?.codeReviewRemainingPercent !== undefined) {
+    body.append(infoRow(t("provider.codeReview"), t("provider.remainingPct", { n: String(st.codeReviewRemainingPercent) })));
   }
   if (st?.version) body.append(infoRow(t("provider.version"), st.version));
   if (id === "kiro" && st?.kiroContextPercent != null) {
@@ -400,6 +412,11 @@ export function usageSection(id: string, enabled: boolean, st: ProviderStatus | 
   if (st) {
     const credits = creditsValue(st);
     if (credits) body.append(usageKvRow("Credits", credits));
+    const spend = id === "claude" ? st.claudeWeb?.spend : undefined;
+    if (spend) {
+      const money = new Intl.NumberFormat(undefined, { style: "currency", currency: spend.currency });
+      body.append(usageKvRow(t("provider.monthlyCap"), `${money.format(spend.used)} / ${money.format(spend.limit)}`));
+    }
   }
 
   card.append(body);
@@ -745,6 +762,50 @@ function refreshEverySelect(cfg: ProviderCfg): HTMLElement {
   return fieldRow(t("settingsRefreshEvery"), select);
 }
 
+function kiloOrganizations(cfg: ProviderCfg): HTMLElement {
+  const vi = currentLang() === "vi";
+  const wrap = el("div", "pp-field-stack");
+  const select = document.createElement("select");
+  select.className = "settings-input pp-select";
+  select.setAttribute("aria-label", vi ? "Phạm vi Kilo" : "Kilo scope");
+  const refresh = el("button", "sw-pill-btn", vi ? "Tải lại tổ chức" : "Refresh organizations") as HTMLButtonElement;
+  refresh.type = "button";
+  const hint = el("div", "pp-field-hint", vi
+    ? "Lấy danh sách tổ chức của tài khoản; chọn để xem hạn mức theo tổ chức."
+    : "Fetch the account's organizations; pick one to scope quota to it.");
+  const feedback = el("div", "pp-field-hint");
+  feedback.setAttribute("aria-live", "polite");
+  type Org = { id: string; name: string };
+  let orgs: Org[] = [];
+  const paint = () => {
+    const selected = cfg.kiloOrgID ?? "";
+    const choices = [...orgs];
+    if (selected && !choices.some(org => org.id === selected)) {
+      choices.unshift({ id: selected, name: cfg.kiloOrgName || selected });
+    }
+    select.replaceChildren(new Option(vi ? "Cá nhân" : "Personal", ""),
+      ...choices.map(org => new Option(org.name, org.id)));
+    select.value = selected;
+  };
+  select.addEventListener("change", () => {
+    cfg.kiloOrgID = select.value || null;
+    cfg.kiloOrgName = orgs.find(org => org.id === select.value)?.name ?? null;
+  });
+  refresh.addEventListener("click", () => {
+    refresh.disabled = true;
+    feedback.textContent = vi ? "Đang tải…" : "Loading…";
+    void invoke<Org[]>("kilo_list_organizations", { apiKey: cfg.apiKey ?? null }).then(rows => {
+      orgs = rows;
+      feedback.textContent = rows.length ? "" : (vi ? "Tài khoản chưa có tổ chức." : "This account has no organizations.");
+      paint();
+    }).catch(error => { feedback.textContent = String(error); })
+      .finally(() => { refresh.disabled = false; });
+  });
+  paint();
+  wrap.append(fieldRow(vi ? "Phạm vi tổ chức" : "Organization scope", select), refresh, hint, feedback);
+  return wrap;
+}
+
 /** macOS settingsSection: THIẾT LẬP card + MENU BAR card (P4 reskin). */
 export function setupSection(cfg: ProviderCfg): HTMLElement {
   const id = cfg.id;
@@ -793,6 +854,7 @@ export function setupSection(cfg: ProviderCfg): HTMLElement {
     ));
     body.append(el("div", "pp-field-hint", t("devin.organization.hint")));
   }
+  if (id === "kilo") body.append(kiloOrganizations(cfg));
   if (id === "openai" || id === "deepgram") {
     body.append(fieldRow(
       "Project ID",
@@ -833,6 +895,8 @@ export function setupSection(cfg: ProviderCfg): HTMLElement {
   card.append(body);
   group.append(card);
   wrap.append(group);
+
+  if (id === "claude") wrap.append(claudeAccountsCard(true));
 
   // MENU BAR card — tray visibility alone (mockup P4).
   const menuGroup = el("div", "sw-group");
@@ -1070,4 +1134,3 @@ export function elevenlabsKeysCard(): HTMLElement {
   group.append(card);
   return group;
 }
-

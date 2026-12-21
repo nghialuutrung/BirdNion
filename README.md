@@ -11,6 +11,7 @@
 [![Latest release](https://img.shields.io/github/v/release/hapo-nghialuu/BirdNion?style=flat-square&color=0a0a0c)](https://github.com/hapo-nghialuu/BirdNion/releases/latest)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-0a0a0c?style=flat-square)](https://github.com/hapo-nghialuu/BirdNion/releases/latest)
 [![Linux x86_64](https://img.shields.io/badge/Linux-x86__64-fcc624?style=flat-square&logo=linux&logoColor=111)](https://github.com/hapo-nghialuu/BirdNion/releases/latest)
+[![Windows x64 preview](https://img.shields.io/badge/Windows-x64%20preview-0078d4?style=flat-square)](docs/build.md#windows-x64-preview)
 [![Homebrew](https://img.shields.io/badge/brew-hapo--nghialuu%2Ftap%2Fbirdnion-orange?style=flat-square)](https://github.com/hapo-nghialuu/homebrew-tap)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6e5aff?style=flat-square)](LICENSE)
 
@@ -33,6 +34,7 @@ The native macOS app uses SwiftUI/AppKit and a vendored, trimmed `CodexBarCore` 
 
 - macOS 14+ (Sonoma)
 - Linux x86_64 for the published `.deb`, `.rpm`, and `.AppImage` bundles
+- Windows 10/11 x64 preview: WebView2 Runtime and an unsigned per-user NSIS installer. See the [build notes and verification limits](docs/build.md#windows-x64-preview).
 
 ### GitHub Releases
 

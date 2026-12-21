@@ -14,7 +14,7 @@ BirdNion hiện có các lane phân phối:
 - **macOS local (fallback)**: `Scripts/release.sh` chạy cùng verification gate, bump version, build universal `.app`, tạo zip, tạo/cập nhật GitHub Release và cập nhật Homebrew cask.
 - **Linux manual (fallback/repair)**: `.github/workflows/linux-release.yml` là workflow `workflow_dispatch` thủ công. Workflow không tự bump version và không tự tạo tag; nó nhận một tag release đã tồn tại, checkout ref được dispatch, rồi đính kèm `.deb`, `.rpm` và `.AppImage` vào release đó. Chỉ dùng khi cần repair/rebuild Linux cho một release có sẵn.
 
-Windows 10/11 x64/ARM64 là **development target**, chưa phải lane phân phối. `linux/src-tauri/tauri.windows.conf.json` mới mô tả NSIS current-user + WebView2 bootstrapper và hiện cố ý để `resources: []`; chưa có sidecar Windows được bundle hoặc workflow Windows nào được xác minh.
+Windows 10/11 x64 là **bản thử nghiệm**. Workflow `linux-build.yml` có job kiểm thử Windows; job `windows` trong `release.yml` build từ đúng tag và đính kèm NSIS chưa ký cùng checksum vào GitHub Release. ARM64 chưa có bundle.
 
 Với lane CI chuẩn, tag `vX.Y.Z` và Linux asset luôn cùng một source commit
 (job `linux` checkout đúng tag do job `macos` tạo). Chỉ khi dùng lane manual
@@ -25,9 +25,29 @@ Với lane CI chuẩn, tag `vX.Y.Z` và Linux asset luôn cùng một source com
 
 Workflow Linux thủ công chỉ kiểm tra `inputs.tag` khớp `linux/src-tauri/tauri.conf.json.version`; nó không kiểm tra tag phải trỏ cùng commit với `main`. Khi release lại Linux cho một tag macOS đã tồn tại, cần ghi rõ Linux asset được build từ commit nào.
 
-### Windows build status — chưa phải runbook phát hành
+### Windows x64 preview
 
-Target dự kiến gồm bốn evidence lanes độc lập: Windows 10 x64, Windows 10 ARM64, Windows 11 x64 và Windows 11 ARM64. Trạng thái hiện tại là `FLASH_UNVERIFIED` vì test suite đã defer và chưa có native Windows compile, runtime hoặc install receipt.
+Yêu cầu: Node.js 22 trở lên, Rust MSVC x64, Visual Studio Build Tools với workload Desktop development with C++, Windows SDK, Git Bash, Go 1.26 và mã nguồn CLIProxyAPI mà bạn được phép truy cập.
+
+Chạy trong Git Bash từ thư mục gốc:
+
+```bash
+CLIPROXYAPI_SOURCE=/path/to/CLIProxyAPI GOOS=windows GOARCH=amd64 linux/scripts/build-cliproxy.sh
+powershell.exe -NoProfile -File linux/scripts/verify-windows-pe.ps1 linux/src-tauri/binaries/cliproxyapi.exe
+cd linux
+npm.cmd ci
+npm.cmd test
+cargo test --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+npm.cmd run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis
+```
+
+Installer nằm trong `linux/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`. Gói cài cho người dùng hiện tại và có bootstrapper cho WebView2. Installer chưa ký nên Windows có thể hiện “Unknown publisher” hoặc cảnh báo SmartScreen. Trước khi dùng bản tải về, đối chiếu SHA-256 với file `.sha256` trên release.
+
+Để chụp UI với dữ liệu giả, thoát phiên BirdNion đang chạy rồi khởi động lại với `BIRDNION_DEMO=1` (PowerShell: `$env:BIRDNION_DEMO = '1'; .\birdnion.exe`). Chế độ demo chỉ đọc, không truy cập tài khoản, log hoặc dịch vụ nhà cung cấp thật, và không bật mặc định. Mở Settings → General → Burn Down window để xem quota giả trong cửa sổ nhỏ.
+
+Trên Windows, dùng `Ctrl+Alt+B` để mở hoặc ẩn popover, nếu tổ hợp phím chưa được ứng dụng khác đăng ký. BirdNion đọc log Claude từ `%USERPROFILE%\.claude\projects` (hoặc `CLAUDE_CONFIG_DIR`), và log Codex từ `sessions` và `archived_sessions` trong `%USERPROFILE%\.codex` (hoặc `CODEX_HOME`).
+
+Trong Settings → Providers → Claude, thêm hồ sơ rồi chọn **Chuẩn bị tích hợp shell**. Chạy lệnh hiển thị trong PowerShell (Windows; cần `claude.exe` hoặc shim npm `claude.ps1`), Bash hoặc Zsh (Linux/macOS), sau đó chạy `claude auth login` cho từng hồ sơ đã chọn. Có thể thêm lệnh tích hợp vào hồ sơ khởi động shell nếu muốn tự động nạp; BirdNion không tự sửa tệp khởi động. Tùy chọn tiếp tục phiên của tài khoản khác tắt mặc định và chỉ thêm `--allow-account-switch` khi có cả `-p`/`--print` và `--resume`/`--continue`. Lịch sử phiên cục bộ được chia sẻ qua thư mục Claude mặc định, nhưng thông tin đăng nhập không được sao chép giữa các hồ sơ.
 
 Static implementation đã có:
 
@@ -37,14 +57,13 @@ Static implementation đã có:
 - NSIS/current-user/WebView2 config, single-instance callback và tray branch;
 - Claude/Gemini/Cursor source-path discovery, Cursor SQLite read-only + browser fallback.
 
-Chưa được phép dùng để build và phát hành public cho tới khi có đủ:
+Chưa xác nhận hỗ trợ đầy đủ trên Windows 10/11. Các kiểm thử còn lại:
 
-- CLIProxyAPI sidecar source/version/SHA, PE architecture x64/ARM64 và Tauri bundle resource;
 - native browser/DPAPI, tray/window/single-instance, process cleanup và provider First Live journeys;
 - clean install, same-architecture upgrade, uninstall, SmartScreen/`Unknown publisher` guidance và downloaded-asset verification;
-- hai Windows CI và release lanes độc lập, exact tag/commit/version, installer SHA-256 và receipts trên đủ bốn OS/architecture lanes.
+- xác minh job Windows CI/release và chứng nhận trên từng hệ điều hành/kiến trúc được công bố hỗ trợ.
 
-Cross-compile hoặc static check trên macOS không thay native evidence. Cho đến khi các gate trên pass, README/release notes/download page không được claim Windows supported hoặc released.
+Cross-compile hoặc static check trên macOS không thay thế kiểm thử native trên Windows.
 
 ## Mở project
 ```bash

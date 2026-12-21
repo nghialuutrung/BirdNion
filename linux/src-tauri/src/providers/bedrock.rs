@@ -189,12 +189,12 @@ fn env_region() -> Option<String> {
 }
 
 fn resolve_from_profile(profile: &str, config_region: Option<&str>) -> Result<Resolved, String> {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let cred_map = std::fs::read_to_string(format!("{home}/.aws/credentials"))
+    let home = crate::platform::paths::home_with_env_override().unwrap_or_else(|| "/".into());
+    let cred_map = std::fs::read_to_string(home.join(".aws/credentials"))
         .ok()
         .map(|s| parse_ini(&s))
         .unwrap_or_default();
-    let config_map = std::fs::read_to_string(format!("{home}/.aws/config"))
+    let config_map = std::fs::read_to_string(home.join(".aws/config"))
         .ok()
         .map(|s| parse_ini(&s))
         .unwrap_or_default();

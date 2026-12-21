@@ -18,6 +18,14 @@ struct GitHubRelease {
     prerelease: bool,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+struct ReleaseAsset {
+    name: String,
+    browser_download_url: String,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -46,9 +54,14 @@ pub async fn check_update(
     }
     let releases: Vec<GitHubRelease> = resp.json().await.map_err(|e| e.to_string())?;
     Ok(
-        pick_latest(&releases, &channel, &current_version).map(|r| UpdateInfo {
-            version: r.tag_name.clone(),
-            url: r.html_url.clone(),
+        pick_latest(&releases, &channel, &current_version, installer_suffix()).map(|r| {
+            UpdateInfo {
+                version: r.tag_name.clone(),
+                url: installer_suffix()
+                    .and_then(|suffix| installer(r, suffix))
+                    .unwrap_or(&r.html_url)
+                    .to_owned(),
+            }
         }),
     )
 }
@@ -60,11 +73,13 @@ fn pick_latest<'a>(
     releases: &'a [GitHubRelease],
     channel: &str,
     current: &str,
+    installer_suffix: Option<&str>,
 ) -> Option<&'a GitHubRelease> {
     releases
         .iter()
         .filter(|r| !r.draft && (channel == "beta" || !r.prerelease))
         .filter(|r| semver_is_newer(&r.tag_name, current))
+        .filter(|r| installer_suffix.is_none_or(|suffix| installer(r, suffix).is_some()))
         .max_by(|a, b| {
             if semver_is_newer(&a.tag_name, &b.tag_name) {
                 std::cmp::Ordering::Greater
@@ -74,6 +89,26 @@ fn pick_latest<'a>(
                 std::cmp::Ordering::Equal
             }
         })
+}
+
+fn installer_suffix() -> Option<&'static str> {
+    if cfg!(target_os = "windows") {
+        Some(if cfg!(target_arch = "aarch64") {
+            "_arm64-setup.exe"
+        } else {
+            "_x64-setup.exe"
+        })
+    } else {
+        None
+    }
+}
+
+fn installer<'a>(release: &'a GitHubRelease, suffix: &str) -> Option<&'a str> {
+    release
+        .assets
+        .iter()
+        .find(|asset| asset.name.starts_with("BirdNion_") && asset.name.ends_with(suffix))
+        .map(|asset| asset.browser_download_url.as_str())
 }
 
 /// Parsed semver-ish tag: numeric dot components + whether it has a
@@ -155,6 +190,7 @@ mod tests {
             html_url: format!("https://example.com/{tag}"),
             prerelease,
             draft,
+            assets: vec![],
         }
     }
 
@@ -165,7 +201,7 @@ mod tests {
             release("0.8.7", false, true),
             release("0.8.6", false, false),
         ];
-        let picked = pick_latest(&releases, "stable", "0.8.5").unwrap();
+        let picked = pick_latest(&releases, "stable", "0.8.5", None).unwrap();
         assert_eq!(picked.tag_name, "0.8.6");
     }
 
@@ -175,13 +211,35 @@ mod tests {
             release("0.9.0-beta.1", true, false),
             release("0.8.6", false, false),
         ];
-        let picked = pick_latest(&releases, "beta", "0.8.5").unwrap();
+        let picked = pick_latest(&releases, "beta", "0.8.5", None).unwrap();
         assert_eq!(picked.tag_name, "0.9.0-beta.1");
     }
 
     #[test]
     fn pick_latest_none_when_up_to_date() {
         let releases = vec![release("0.8.6", false, false)];
-        assert!(pick_latest(&releases, "stable", "0.8.6").is_none());
+        assert!(pick_latest(&releases, "stable", "0.8.6", None).is_none());
+    }
+
+    #[test]
+    fn windows_uses_the_latest_release_with_the_matching_nsis_asset() {
+        let mut available = release("v1.2.0", false, false);
+        for name in [
+            "BirdNion_1.2.0_arm64-setup.exe",
+            "BirdNion_1.2.0_x64-setup.exe.sha256",
+            "BirdNion_1.2.0_x64-setup.exe",
+        ] {
+            available.assets.push(ReleaseAsset {
+                name: name.into(),
+                browser_download_url: format!("https://example.com/{name}"),
+            });
+        }
+        let releases = [release("v1.3.0", false, false), available];
+        let matched = pick_latest(&releases, "stable", "1.0.0", Some("_x64-setup.exe")).unwrap();
+        assert_eq!(matched.tag_name, "v1.2.0");
+        assert_eq!(
+            installer(matched, "_x64-setup.exe"),
+            Some("https://example.com/BirdNion_1.2.0_x64-setup.exe")
+        );
     }
 }

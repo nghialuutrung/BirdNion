@@ -13,6 +13,7 @@ export default defineConfig(async () => ({
         main: resolve(__dirname, "index.html"),
         settings: resolve(__dirname, "settings.html"),
         panel: resolve(__dirname, "panel.html"),
+        burnDown: resolve(__dirname, "burn-down.html"),
       },
     },
   },

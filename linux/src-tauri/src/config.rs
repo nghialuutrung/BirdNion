@@ -1469,17 +1469,21 @@ mod fail_closed_and_lossless_tests {
     #[test]
     fn save_fails_closed_when_no_config_root_is_available() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let keys = ["BIRDNION_CONFIG", "XDG_CONFIG_HOME", "HOME"];
+        let keys: &[_] = if cfg!(windows) {
+            &["BIRDNION_CONFIG", "APPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"]
+        } else {
+            &["BIRDNION_CONFIG", "XDG_CONFIG_HOME", "HOME"]
+        };
         let previous: Vec<_> = keys
             .iter()
             .map(|key| (*key, std::env::var_os(key)))
             .collect();
-        for key in keys {
+        for &key in keys {
             std::env::set_var(key, "");
         }
 
-        assert!(config_path().is_none());
-        assert!(support_dir().is_none());
+        let config = config_path();
+        let support = support_dir();
         let result = save(&Settings::default());
 
         for (key, value) in previous {
@@ -1489,6 +1493,8 @@ mod fail_closed_and_lossless_tests {
                 std::env::remove_var(key);
             }
         }
+        assert!(config.is_none());
+        assert!(support.is_none());
         assert!(result.is_err());
     }
 
@@ -1767,16 +1773,25 @@ mod fail_closed_and_lossless_tests {
         local.version = 2;
         local.settings_revision += 1;
         let replacement = br#"{"version":9,"settingsRevision":9,"providers":[]}"#.to_vec();
+        let mut replaced = false;
 
-        let error =
+        let result =
             write_unlocked_with_hook(&transaction.file, &local, expected_bytes.as_deref(), || {
-                std::fs::rename(&current, &detached).unwrap();
+                if let Err(error) = std::fs::rename(&current, &detached) {
+                    assert!(cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied, "{error}");
+                    return;
+                }
                 std::fs::create_dir(&current).unwrap();
                 std::fs::write(&path, &replacement).unwrap();
-            })
-            .unwrap_err();
-        assert!(error.contains("settings directory route changed"));
-        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+                replaced = true;
+            });
+        if replaced {
+            assert!(result.unwrap_err().contains("settings directory route changed"));
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        } else {
+            result.unwrap();
+            assert_eq!(read_settings_file(&transaction.file).unwrap().unwrap().version, 2);
+        }
         drop(transaction);
 
         std::env::remove_var("BIRDNION_CONFIG");
@@ -1795,15 +1810,23 @@ mod fail_closed_and_lossless_tests {
         let replacement =
             br#"{"version":9,"settingsRevision":0,"providers":[{"id":"claude","apiKey":"keep"}]}"#;
 
+        let mut replaced = false;
         let result = read_settings_file_with_hook(&transaction.file, || {
-            std::fs::rename(&current, &detached).unwrap();
+            if let Err(error) = std::fs::rename(&current, &detached) {
+                assert!(cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied, "{error}");
+                return;
+            }
             std::fs::create_dir(&current).unwrap();
             std::fs::write(&path, replacement).unwrap();
+            replaced = true;
         });
-        assert!(result
-            .unwrap_err()
-            .contains("settings directory route changed"));
-        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        if replaced {
+            assert!(result.unwrap_err().contains("settings directory route changed"));
+            assert_eq!(std::fs::read(&path).unwrap(), replacement);
+        } else {
+            assert!(result.unwrap().is_none());
+            assert!(!path.exists());
+        }
         drop(transaction);
 
         let _ = std::fs::remove_dir_all(base);

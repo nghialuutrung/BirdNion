@@ -3,6 +3,9 @@
 // + instrument hairline panes. Display folded into General; Debug into Advanced.
 
 import { invoke } from "@tauri-apps/api/core";
+import { emit, listen } from "@tauri-apps/api/event";
+import { getTrayMetric, QUOTA_REQUEST, QUOTA_SNAPSHOT, TRAY_METRIC_KEY,
+  type QuotaSnapshot, type TrayMetric } from "./live-quota";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { t, currentLang, langPreference, setLang, SUPPORTED_LANGS, type LangPreference } from "./i18n";
@@ -17,7 +20,7 @@ import {
   isHidePersonalInfo, setHidePersonalInfo,
   getMonthlyBudgetUsd, setMonthlyBudgetUsd,
   getProviderBudgetUsd, setProviderBudgetUsd,
-  REFRESH_OPTIONS, aboutSection,
+  REFRESH_OPTIONS, aboutSection, TRAY_DISPLAY_CHANGED_EVENT,
 } from "./settings-about";
 import type { UsageSourceId, BudgetPeriod } from "./usage";
 import { budgetPeriod, setBudgetPeriod } from "./usage";
@@ -30,12 +33,133 @@ import { getAppearance, setAppearance, type Appearance } from "./theme";
 import { insightsPane } from "./insights-pane";
 import { actionCenterPane, latestIssueCount, ACTION_CENTER_UPDATED_EVENT } from "./action-center";
 import { agentsPane } from "./settings-agents";
+import { popoverShortcutFromKey } from "./shortcut-keys";
+import { SETTINGS_SNAPSHOT_CHANGED_EVENT } from "./settings-persistence";
+import { currencies, currencyPreference, CURRENCY_KEY, CURRENCY_EVENT, refreshCurrencyRates } from "./currency";
 
 const TAB_KEY = "birdnion.settingsSection";
 
+function windowsShortcutControl(vi: boolean): HTMLElement {
+  const wrap = el("div", "sw-tray-metric");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "sw-pill-btn sw-shortcut-pill";
+  button.disabled = true;
+  const feedback = el("div", "sw-row-sub");
+  feedback.setAttribute("aria-live", "polite");
+  wrap.append(button, feedback);
+  let active: string | null = null;
+  let recording = false;
+  const paint = () => {
+    button.textContent = recording
+      ? (vi ? "Nhấn tổ hợp phím…" : "Press shortcut…")
+      : (active?.replace("Super+", "Win+") ?? (vi ? "Chưa gán" : "Not assigned"));
+    button.setAttribute("aria-label", (vi ? "Đổi phím tắt: " : "Change shortcut: ") + button.textContent);
+  };
+  void invoke<string | null>("get_popover_shortcut").then(value => {
+    active = value;
+    button.disabled = false;
+    paint();
+  }).catch(error => { feedback.textContent = String(error); });
+  paint();
+  button.addEventListener("click", () => {
+    recording = !recording;
+    feedback.textContent = "";
+    paint();
+  });
+  button.addEventListener("blur", () => {
+    recording = false;
+    paint();
+  });
+  button.addEventListener("keydown", event => {
+    if (!recording || event.key === "Tab") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      recording = false;
+      paint();
+      return;
+    }
+    const value = popoverShortcutFromKey(event);
+    if (!value || event.repeat) return;
+    recording = false;
+    button.disabled = true;
+    paint();
+    void invoke("set_popover_shortcut", { value }).then(() => {
+      active = value;
+      void invoke("get_settings")
+        .then(settings => emit(SETTINGS_SNAPSHOT_CHANGED_EVENT, settings))
+        .catch(() => {});
+    }).catch(error => {
+      feedback.textContent = (vi ? "Không thể gán phím tắt: " : "Couldn't assign shortcut: ") + String(error);
+    }).finally(() => {
+      button.disabled = false;
+      paint();
+    });
+  });
+  return wrap;
+}
+
+function windowsTrayMetricControl(vi: boolean): HTMLElement {
+  const wrap = el("div", "sw-tray-metric");
+  const mode = document.createElement("select");
+  const provider = document.createElement("select");
+  const windowSelect = document.createElement("select");
+  for (const select of [mode, provider, windowSelect]) select.className = "sw-select";
+  mode.setAttribute("aria-label", vi ? "Chế độ quota khay" : "Tray quota mode");
+  provider.setAttribute("aria-label", vi ? "Nhà cung cấp ghim" : "Pinned provider");
+  windowSelect.setAttribute("aria-label", vi ? "Kỳ quota ghim" : "Pinned quota window");
+  mode.add(new Option(vi ? "Quota thấp nhất" : "Lowest quota", "lowest"));
+  mode.add(new Option(vi ? "Ghim nhà cung cấp" : "Pinned provider", "pinned"));
+  mode.add(new Option(vi ? "Xoay mỗi 5 giây" : "Rotate every 5 seconds", "rotate"));
+  let metric = getTrayMetric();
+  let snapshot: QuotaSnapshot = { statuses: [], stale: [] };
+  mode.value = metric.mode;
+  const paint = () => {
+    provider.hidden = windowSelect.hidden = mode.value !== "pinned";
+    const option = (name: string, id: string) => new Option(name, id);
+    provider.replaceChildren(option(vi ? "Chọn nhà cung cấp" : "Select provider", ""),
+      ...snapshot.statuses.map(s => option(s.displayName, s.id)));
+    if (metric.provider && !snapshot.statuses.some(s => s.id === metric.provider)) {
+      provider.add(option(metric.provider, metric.provider));
+    }
+    provider.value = metric.provider ?? "";
+    const windows = snapshot.statuses.find(s => s.id === metric.provider)?.windows ?? [];
+    windowSelect.replaceChildren(option(vi ? "Kỳ thấp nhất" : "Lowest window", ""),
+      ...[...new Set(windows.map(w => w.label))].map(label => option(label, label)));
+    if (metric.window && !windows.some(w => w.label === metric.window)) {
+      windowSelect.add(option(metric.window, metric.window));
+    }
+    windowSelect.value = metric.window ?? "";
+  };
+  const save = (next: TrayMetric) => {
+    metric = next;
+    localStorage.setItem(TRAY_METRIC_KEY, JSON.stringify(metric));
+    void emit(TRAY_DISPLAY_CHANGED_EVENT, { metric }).catch(() => {});
+    paint();
+  };
+  mode.onchange = () => save({ ...metric, mode: mode.value as TrayMetric["mode"] });
+  provider.onchange = () => save({ ...metric, provider: provider.value, window: "" });
+  windowSelect.onchange = () => save({ ...metric, window: windowSelect.value });
+  wrap.append(mode, provider, windowSelect);
+  paint();
+  void listen<QuotaSnapshot>(QUOTA_SNAPSHOT, ({ payload }) => {
+    snapshot = payload;
+    paint();
+  }).then(unlisten => requestAnimationFrame(() => {
+    if (!wrap.isConnected) { unlisten(); return; }
+    const observer = new MutationObserver(() => {
+      if (!wrap.isConnected) { observer.disconnect(); unlisten(); }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    void emit(QUOTA_REQUEST).catch(() => {});
+  })).catch(() => {});
+  return wrap;
+}
+
 type SettingsTabId =
   | "general" | "actionCenter" | "providers" | "agents" | "claudeCode" | "insights"
-  | "advanced" | "about"
+  | "hooks" | "advanced" | "about"
   // legacy ids still routed from tray / older localStorage
   | "display" | "debug";
 
@@ -55,6 +179,7 @@ const NAV: NavItem[] = [
   { id: "agents", icon: "chart.bar", titleKey: "settingsTabAgents", iconBg: "#0F766E" },
   { id: "insights", icon: "chart.bar", titleKey: "settingsTabInsights", iconBg: "#D97706" },
   { id: "claudeCode", icon: "terminal", titleKey: "settingsTabClaudeCode", iconBg: "#8C59D9" },
+  { id: "hooks", icon: "terminal", titleKey: "settingsTabHooks", iconBg: "#C25E32" },
   { id: "advanced", icon: "slider.horizontal.3", titleKey: "settingsTabAdvanced", iconBg: "#8C8C94" },
   { id: "about", icon: "info.circle", titleKey: "settingsTabAbout", iconBg: "#33A659" },
 ];
@@ -185,6 +310,259 @@ function page(...children: HTMLElement[]): HTMLElement {
   return p;
 }
 
+type AgentValues = Record<string, string | boolean>;
+
+type HookRule = {
+  id: string; enabled: boolean; event: string; provider: string | null;
+  threshold: number | null; executable: string; arguments: string[]; timeoutSeconds: number;
+};
+
+async function hooksPane(): Promise<HTMLElement> {
+  const vi = currentLang() === "vi";
+  const hooks = await invoke<{ enabled: boolean; events: HookRule[] }>("get_hooks");
+  const settings = await invoke<{ providers: { id: string; displayName?: string }[] }>("get_settings");
+  const status = el("div", "sw-card-footer-note");
+  status.setAttribute("role", "status");
+  const events = [
+    ["usage_updated", vi ? "Cập nhật hạn mức" : "Usage updated"],
+    ["quota_low", vi ? "Hạn mức thấp" : "Quota low"],
+    ["quota_reached", vi ? "Hết hạn mức" : "Quota reached"],
+    ["quota_reset", vi ? "Đặt lại hạn mức" : "Quota reset"],
+    ["refresh_failed", vi ? "Làm mới thất bại" : "Refresh failed"],
+    ["provider_recovered", vi ? "Nhà cung cấp phục hồi" : "Provider recovered"],
+  ];
+  const rules = el("div", "");
+  const actions = el("div", "ccp-seg");
+  const button = (label: string, act: () => void) => {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.className = "sw-pill-btn";
+    control.textContent = label;
+    control.addEventListener("click", act);
+    return control;
+  };
+  const input = (label: string, value: string, change: (value: string) => void) => {
+    const control = document.createElement("input");
+    control.className = "settings-input settings-input-wide";
+    control.setAttribute("aria-label", label);
+    control.value = value;
+    control.addEventListener("input", () => change(control.value));
+    return control;
+  };
+  const select = (label: string, value: string, options: string[][], change: (value: string) => void) => {
+    const control = document.createElement("select");
+    control.className = "sw-select";
+    control.setAttribute("aria-label", label);
+    for (const [key, name] of options) control.add(new Option(name, key));
+    control.value = value;
+    control.addEventListener("change", () => change(control.value));
+    return control;
+  };
+  const pendingArguments = new Map<string, string>();
+  const draw = () => {
+    rules.replaceChildren();
+    if (!hooks.events.length) {
+      rules.append(el("div", "sw-card-footer-note", vi ? "Chưa có quy tắc hook." : "No hook rules yet."));
+    }
+    for (const [index, rule] of hooks.events.entries()) {
+      const eventLabel = vi ? "Sự kiện" : "Event";
+      const providerLabel = vi ? "Nhà cung cấp" : "Provider";
+      const pathLabel = vi ? "Tệp thực thi" : "Executable";
+      const argsLabel = vi ? "Đối số" : "Arguments";
+      const timeoutLabel = vi ? "Thời gian chờ (giây)" : "Timeout (seconds)";
+      const thresholdLabel = vi ? "Ngưỡng đã dùng (%)" : "Usage threshold (%)";
+      const threshold = input(thresholdLabel, rule.threshold === null ? "" : String(Math.round(rule.threshold * 10000) / 100), value => {
+        rule.threshold = value.trim() ? Number(value) / 100 : null;
+      });
+      const thresholdRow = labeledRow(thresholdLabel,
+        vi ? "Để trống để dùng ngưỡng cảnh báo hạn mức." : "Leave blank to use quota warning thresholds.", threshold);
+      thresholdRow.style.display = rule.event === "quota_low" ? "" : "none";
+      const providerOptions = [["", vi ? "Bất kỳ nhà cung cấp" : "Any provider"],
+        ...settings.providers.map(p => [p.id, p.displayName || p.id])];
+      if (rule.provider && !providerOptions.some(([id]) => id === rule.provider)) {
+        providerOptions.push([rule.provider, rule.provider]);
+      }
+      const enabled = switchToggle(rule.enabled, value => { rule.enabled = value; });
+      enabled.setAttribute("aria-label", vi ? "Bật quy tắc" : "Enable rule");
+      rules.append(card(`${vi ? "Quy tắc" : "Rule"} ${index + 1}`, [
+        labeledRow(vi ? "Bật quy tắc" : "Enable rule", "", enabled),
+        labeledRow(eventLabel, "", select(eventLabel, rule.event, events, value => {
+          rule.event = value;
+          thresholdRow.style.display = value === "quota_low" ? "" : "none";
+        })),
+        labeledRow(providerLabel, "", select(providerLabel, rule.provider ?? "", providerOptions, value => {
+          rule.provider = value || null;
+        })),
+        thresholdRow,
+        labeledRow(pathLabel, vi ? "Đường dẫn tuyệt đối; Windows yêu cầu tệp .exe." : "Absolute path; Windows requires an .exe file.",
+          input(pathLabel, rule.executable, value => { rule.executable = value.trim(); })),
+        labeledRow(argsLabel, vi ? "Mảng JSON, ví dụ [\"--notify\"]." : "JSON array, e.g. [\"--notify\"].",
+          input(argsLabel, pendingArguments.get(rule.id) ?? JSON.stringify(rule.arguments), value => {
+            pendingArguments.set(rule.id, value);
+          })),
+        labeledRow(timeoutLabel, "0.1–300",
+          input(timeoutLabel, String(rule.timeoutSeconds), value => { rule.timeoutSeconds = Number(value); })),
+        labeledRow("", "", button(vi ? "Xóa quy tắc" : "Delete rule", () => {
+          pendingArguments.delete(rule.id);
+          hooks.events.splice(index, 1);
+          draw();
+        })),
+      ]));
+    }
+    add.disabled = hooks.events.length >= 32;
+  };
+  const add = button(vi ? "Thêm quy tắc" : "Add rule", () => {
+    hooks.events.push({ id: crypto.randomUUID(), enabled: true, event: "quota_low",
+      provider: null, threshold: null, executable: "", arguments: [], timeoutSeconds: 10 });
+    draw();
+  });
+  const save = button(vi ? "Lưu quy tắc" : "Save rules", () => {
+    try {
+      for (const rule of hooks.events) {
+        if (rule.threshold !== null && !Number.isFinite(rule.threshold)) {
+          status.textContent = vi ? "Ngưỡng đã dùng phải là số." : "Usage threshold must be a number.";
+          return;
+        }
+        const value = pendingArguments.get(rule.id);
+        if (value === undefined) continue;
+        const args: unknown = JSON.parse(value);
+        if (!Array.isArray(args) || args.some(arg => typeof arg !== "string")) throw new Error();
+        rule.arguments = args;
+      }
+    } catch {
+      status.textContent = vi ? "Đối số phải là mảng JSON các chuỗi." : "Arguments must be a JSON array of strings.";
+      return;
+    }
+    save.disabled = true;
+    void invoke("save_hooks", { hooks }).then(() => {
+      status.textContent = vi ? "Đã lưu quy tắc hook." : "Hook rules saved.";
+    }).catch(error => { status.textContent = String(error); })
+      .finally(() => { save.disabled = false; });
+  });
+  actions.append(add, save);
+  draw();
+  const masterLabel = vi ? "Bật hooks" : "Enable hooks";
+  const master = switchToggle(hooks.enabled, value => { hooks.enabled = value; });
+  master.setAttribute("aria-label", masterLabel);
+  return page(paneHeader("Hooks", vi ? "Chạy lệnh cục bộ khi hạn mức hoặc trạng thái thay đổi."
+    : "Run local commands when quota or provider status changes."),
+    card(null, [labeledRow(masterLabel, vi ? "Tắt mặc định; không chạy qua shell." : "Off by default; commands do not run through a shell.", master)]),
+    rules, actions, status);
+}
+
+async function agentConfigPane(agent: "omp" | "pi"): Promise<HTMLElement> {
+  const vi = currentLang() === "vi";
+  const config = await invoke<{ path: string; sessions: string; values: AgentValues }>(
+    "get_agent_settings", { agent },
+  );
+  const changes: AgentValues = {};
+  const status = el("div", "sw-card-footer-note");
+  status.setAttribute("role", "status");
+  const fields = (rows: [string, string, string?][]) => rows.map(([key, label, hint]) => {
+    const value = config.values[key];
+    const change = (next: string | boolean) => { changes[key] = next; };
+    const control = key === "prewalkEnabled" || key === "hideThinkingBlock"
+      ? switchToggle(value === true, change)
+      : document.createElement("input");
+    if (control.type !== "checkbox") {
+      control.className = "settings-input settings-input-wide";
+      control.value = typeof value === "string" ? value : "";
+      control.maxLength = 4096;
+      control.addEventListener("input", () => change(control.value.trim()));
+    }
+    control.setAttribute("aria-label", label);
+    return labeledRow(label, hint ?? "", control);
+  });
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "sw-pill-btn";
+  save.textContent = vi ? "Lưu cấu hình" : "Save Config";
+  save.addEventListener("click", () => {
+    const values = { ...changes };
+    save.disabled = true;
+    void invoke("save_agent_settings", { agent, values }).then(() => {
+      for (const [key, value] of Object.entries(values)) {
+        if (changes[key] === value) delete changes[key];
+      }
+      status.textContent = vi ? "Đã lưu cấu hình." : "Configuration saved.";
+    }).catch(error => { status.textContent = String(error); })
+      .finally(() => { save.disabled = false; });
+  });
+  const groups = agent === "omp" ? [
+    card(vi ? "Vai trò mô hình" : "Model Roles", fields([
+      ["default", vi ? "Mặc định" : "Default", "provider/model"],
+      ["plan", "Plan"], ["slow", "Slow"], ["smol", "Smol"], ["task", "Task"], ["advisor", "Advisor"],
+    ])),
+    card(vi ? "Tự động hóa" : "Automation", fields([
+      ["prewalkEnabled", vi ? "Bật Prewalk" : "Enable Prewalk"],
+      ["prewalkTarget", vi ? "Đích Prewalk" : "Prewalk target"],
+    ])),
+  ] : [
+    card(vi ? "Mô hình mặc định" : "Default Model Configuration", fields([
+      ["defaultProvider", vi ? "Nhà cung cấp mặc định" : "Default provider"],
+      ["defaultModel", vi ? "Mô hình mặc định" : "Default model"],
+    ])),
+    card(vi ? "Tùy chọn suy luận" : "Thinking & Reasoning", fields([
+      ["defaultThinkingLevel", vi ? "Mức suy luận" : "Thinking level"],
+      ["hideThinkingBlock", vi ? "Ẩn khối suy luận trong TUI" : "Hide Thinking Blocks in TUI"],
+    ])),
+    card(vi ? "Hiển thị" : "Display", fields([
+      ["theme", vi ? "Giao diện" : "Theme"],
+      ["lastChangelogVersion", vi ? "Phiên bản changelog" : "Changelog version"],
+    ])),
+  ];
+  return page(
+    paneHeader(agent === "omp" ? "Oh My Pi (omp)" : "Pi Agent (pi)",
+      vi ? "Trợ lý lập trình AI đa nhà cung cấp" : "Multi-provider AI Coding Assistant"),
+    ...groups,
+    card(vi ? "Đường dẫn & bảo mật cục bộ" : "Paths & Privacy", [
+      labeledRow(vi ? "Tệp cài đặt" : "Settings file", config.path, el("span", "")),
+      labeledRow(vi ? "Thư mục phiên" : "Sessions directory", config.sessions, el("span", "")),
+      labeledRow(vi ? "Cấu hình chỉ lưu cục bộ" : "Configuration is stored locally", "", save),
+    ]), status,
+  );
+}
+
+async function aiCodingPane(onSaved: () => void, setRoster: (roster: Element | null) => void): Promise<HTMLElement> {
+  const wrap = el("div", "settings-ai-coding");
+  const nav = el("div", "ccp-seg");
+  const detail = el("div", "settings-ai-coding-detail");
+  const choices = [
+    ["profiles", "Claude Code / Codex"], ["omp", "Oh My Pi"], ["pi", "Pi Agent"],
+  ] as const;
+  let request = 0;
+  const open = async (id: (typeof choices)[number][0]) => {
+    const seq = ++request;
+    for (const button of nav.querySelectorAll("button")) {
+      const active = button.dataset.agent === id;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    }
+    detail.replaceChildren(el("div", "loading", "…"));
+    setRoster(null);
+    try {
+      const pane = await (id === "profiles" ? claudeCodePane(onSaved) : agentConfigPane(id));
+      if (seq !== request) return;
+      detail.replaceChildren(pane);
+      if (wrap.isConnected) setRoster(pane.querySelector(".pp-sidebar"));
+    } catch (error) {
+      if (seq === request) detail.replaceChildren(el("div", "empty", `${t("loadError")}: ${error}`));
+    }
+  };
+  for (const [id, label] of choices) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ccp-seg-btn";
+    button.textContent = label;
+    button.dataset.agent = id;
+    button.addEventListener("click", () => { void open(id); });
+    nav.append(button);
+  }
+  wrap.append(nav, detail);
+  await open("profiles");
+  return wrap;
+}
+
 /** One per-provider budget field — same blank/invalid/<=0 → "off"
  * round-trip as the combined `budgetInput` above, factored so the three
  * Claude/Codex/Grok rows share one validation path. */
@@ -241,6 +619,7 @@ async function generalPane(onRefreshMain: () => void): Promise<HTMLElement> {
   langSelect.value = langPreference();
   langSelect.addEventListener("change", () => {
     setLang(langSelect.value as LangPreference);
+    void invoke("localize_live_quota_menu", { vietnamese: currentLang() === "vi" }).catch(() => {});
     void mountSettingsWindow(onRefreshMain);
   });
 
@@ -262,11 +641,29 @@ async function generalPane(onRefreshMain: () => void): Promise<HTMLElement> {
     setAppearance(appearanceSelect.value as Appearance);
   });
 
+  const currency = document.createElement("select");
+  currency.className = "sw-select";
+  currency.setAttribute("aria-label", vi ? "Tiền tệ" : "Currency");
+  currency.add(new Option(vi ? "Theo hệ thống" : "System default", "auto"));
+  for (const code of Object.keys(currencies)) currency.add(new Option(code, code));
+  currency.value = currencyPreference();
+  currency.addEventListener("change", () => {
+    localStorage.setItem(CURRENCY_KEY, currency.value);
+    void emit(CURRENCY_EVENT).catch(() => {});
+    void refreshCurrencyRates(() => invoke("display_currency_rates")).then(updated => {
+      if (updated) return emit(CURRENCY_EVENT);
+    }).catch(() => {});
+  });
+
   // Autostart — never block first paint if plugin is slow/unavailable.
   const autostartOn = (await invokeTimeout<boolean>("get_autostart")) ?? false;
   const autostart = switchToggle(
     autostartOn,
     (v) => { void invoke("set_autostart", { enabled: v }).catch(() => {}); },
+  );
+  const burnDown = switchToggle(
+    (await invokeTimeout<boolean>("get_burn_down_open")) ?? false,
+    (open) => { void invoke("set_burn_down_open", { open }).catch(() => {}); },
   );
 
   // Menu bar % (folded from Display pane)
@@ -297,9 +694,22 @@ async function generalPane(onRefreshMain: () => void): Promise<HTMLElement> {
 
   const system = card(t("settingsSectionSystem"), [
     labeledRow(t("settingsLanguage"), t("settingsLanguageSub"), langSelect),
+    labeledRow(vi ? "Tiền tệ" : "Currency",
+      vi ? "Đơn vị hiển thị chi phí ước tính." : "Display currency for estimated costs.", currency),
     labeledRow(t("settingsAppearance"), t("settingsAppearanceSub"), appearanceSelect),
-    labeledRow(t("settingsShowTrayPercent"), t("settingsShowTrayPercentSub"), showPct),
+    navigator.userAgent.includes("Windows")
+      ? labeledRow(vi ? "Chỉ báo quota trên khay" : "Tray quota indicator",
+        vi ? "Hiện thanh hạn mức và trạng thái trên biểu tượng BirdNion."
+          : "Show the quota bar and status on the BirdNion icon.", showPct)
+      : labeledRow(t("settingsShowTrayPercent"), t("settingsShowTrayPercentSub"), showPct),
+    ...(navigator.userAgent.includes("Windows") ? [
+      labeledRow(vi ? "Quota trên khay" : "Tray quota",
+        vi ? "Chọn quota để theo dõi trên biểu tượng Windows." : "Choose the quota shown by the Windows tray icon.",
+        windowsTrayMetricControl(vi)),
+    ] : []),
     labeledRow(t("settingsLaunchAtLogin"), t("settingsLaunchAtLoginSub"), autostart),
+    labeledRow(vi ? "Cửa sổ Live Quota" : "Live Quota window",
+      vi ? "Theo dõi tiến độ dùng hạn mức trong cửa sổ luôn nổi." : "Track quota pace in an always-on-top mini window.", burnDown),
   ], t("settingsDisplayFooter"));
 
   // Monthly budget (USD) — local UI preference (localStorage, mirrors macOS
@@ -400,6 +810,11 @@ async function generalPane(onRefreshMain: () => void): Promise<HTMLElement> {
   const shortcutNote = el("div", "sw-shortcut-pill",
     vi ? "Ctrl+, (trong cửa sổ chính)" : "Ctrl+, (in main window)");
   const shortcut = card(t("settingsSectionShortcut"), [
+    ...(navigator.userAgent.includes("Windows") ? [labeledRow(
+      vi ? "Mở nhanh bảng quota" : "Open quota popover",
+      vi ? "Phím tắt toàn hệ thống. Bấm để đổi." : "System-wide shortcut. Click to change.",
+      windowsShortcutControl(vi),
+    )] : []),
     labeledRow(t("settingsHotkey"), t("settingsHotkeySub"), shortcutNote),
   ]);
 
@@ -596,10 +1011,17 @@ export function settingsWindowRoot(onProvidersSaved: () => void): HTMLElement {
           pane = await agentsPane();
           break;
         case "claudeCode":
-          pane = await claudeCodePane(onProvidersSaved);
+          pane = await aiCodingPane(onProvidersSaved, roster => {
+            if (seq !== paneSeq) return;
+            extra.replaceChildren(...(roster ? [roster] : []));
+            extra.classList.toggle("visible", roster !== null);
+          });
           break;
         case "insights":
           pane = await insightsPane();
+          break;
+        case "hooks":
+          pane = await hooksPane();
           break;
         case "advanced":
         case "debug":

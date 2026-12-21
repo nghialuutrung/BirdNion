@@ -24,8 +24,8 @@ pub enum ConditionalWriteOutcome {
 /// an in-flight provider refresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DirectoryIdentity {
-    device: u64,
-    inode: u64,
+    pub(super) device: u64,
+    pub(super) inode: u64,
 }
 
 /// An opened directory kept alive across async work. Every `*_at` operation
@@ -33,7 +33,7 @@ pub struct DirectoryIdentity {
 /// again after the provider starts its fetch.
 #[derive(Clone)]
 pub struct BoundDirectory {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     file: Arc<File>,
     identity: DirectoryIdentity,
 }
@@ -57,8 +57,6 @@ impl Eq for BoundDirectory {}
 
 impl BoundDirectory {
     /// Open a real directory without following a final symlink/reparse point.
-    /// Non-Unix platforms fail closed until they have equivalent handle-relative
-    /// primitives.
     pub fn open(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -70,7 +68,11 @@ impl BoundDirectory {
             );
             return Self::from_file(options.open(path)?);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            return Self::from_file(super::atomic_file_windows::open_directory(path)?);
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Err(io::Error::new(
@@ -105,7 +107,11 @@ impl BoundDirectory {
             // SAFETY: `openat` returned a new owned descriptor.
             return Self::from_file(unsafe { File::from_raw_fd(fd) });
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            return Self::from_file(super::atomic_file_windows::open_child(&self.file, name)?);
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = name;
             Err(io::Error::new(
@@ -123,8 +129,16 @@ impl BoundDirectory {
         (self.identity.device, self.identity.inode)
     }
 
-    pub fn matches_metadata(&self, metadata: &std::fs::Metadata) -> bool {
-        directory_identity(metadata).is_some_and(|identity| identity == self.identity)
+    pub fn snapshot_identity(_path: &Path, metadata: &std::fs::Metadata) -> Option<DirectoryIdentity> {
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(unix)]
+        return directory_identity(metadata);
+        #[cfg(windows)]
+        return Self::open(_path).ok().map(|directory| directory.identity);
+        #[cfg(not(any(unix, windows)))]
+        None
     }
 
     pub fn child_directory_has_identity(&self, name: &OsStr, expected: DirectoryIdentity) -> bool {
@@ -175,7 +189,11 @@ impl BoundDirectory {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             return Ok(file);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            return super::atomic_file_windows::open_lock(&self.file, name);
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = name;
             Err(io::Error::new(
@@ -203,12 +221,20 @@ impl BoundDirectory {
         })
     }
 
+    #[cfg(windows)]
+    fn from_file(file: File) -> io::Result<Self> {
+        let identity = super::atomic_file_windows::directory_identity(&file)?;
+        Ok(Self { file: Arc::new(file), identity })
+    }
+
     fn sync_all(&self) -> io::Result<()> {
         #[cfg(unix)]
         {
             return self.file.sync_all();
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        return Ok(());
+        #[cfg(not(any(unix, windows)))]
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "handle-relative directory sync is unsupported on this platform",
@@ -224,11 +250,6 @@ fn directory_identity(metadata: &std::fs::Metadata) -> Option<DirectoryIdentity>
         device: metadata.dev(),
         inode: metadata.ino(),
     })
-}
-
-#[cfg(not(unix))]
-fn directory_identity(_metadata: &std::fs::Metadata) -> Option<DirectoryIdentity> {
-    None
 }
 
 /// Read one regular file relative to a previously bound directory.
@@ -268,7 +289,12 @@ fn open_read_descriptor_at(directory: &BoundDirectory, name: &OsStr) -> io::Resu
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_read_descriptor_at(directory: &BoundDirectory, name: &OsStr) -> io::Result<Option<File>> {
+    super::atomic_file_windows::open_read(&directory.file, name)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_read_descriptor_at(_directory: &BoundDirectory, _name: &OsStr) -> io::Result<Option<File>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -947,7 +973,12 @@ fn open_private_temp_at(directory: &BoundDirectory, name: &OsStr) -> io::Result<
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_private_temp_at(directory: &BoundDirectory, name: &OsStr) -> io::Result<File> {
+    super::atomic_file_windows::create_temp(&directory.file, name)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_private_temp_at(_directory: &BoundDirectory, _name: &OsStr) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -1082,7 +1113,12 @@ fn rename_no_replace_at(
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+#[cfg(windows)]
+fn rename_no_replace_at(directory: &BoundDirectory, source: &OsStr, destination: &OsStr) -> io::Result<()> {
+    super::atomic_file_windows::rename_no_replace(&directory.file, source, destination)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
 fn rename_no_replace_at(
     _directory: &BoundDirectory,
     _source: &OsStr,
@@ -1111,7 +1147,12 @@ fn unlink_file_at_if_present(directory: &BoundDirectory, name: &OsStr) -> io::Re
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn unlink_file_at_if_present(directory: &BoundDirectory, name: &OsStr) -> io::Result<()> {
+    super::atomic_file_windows::unlink_if_present(&directory.file, name)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn unlink_file_at_if_present(_directory: &BoundDirectory, _name: &OsStr) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -1119,7 +1160,7 @@ fn unlink_file_at_if_present(_directory: &BoundDirectory, _name: &OsStr) -> io::
     ))
 }
 
-fn validate_file_name(name: &OsStr) -> io::Result<()> {
+pub(super) fn validate_file_name(name: &OsStr) -> io::Result<()> {
     let mut components = Path::new(name).components();
     let is_single_normal = matches!(
         components.next(),
@@ -1276,7 +1317,7 @@ impl Drop for BoundTempGuard {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod bound_directory_tests {
     use super::*;
     use std::ffi::OsStr;
@@ -1294,8 +1335,6 @@ mod bound_directory_tests {
 
     #[test]
     fn bound_conditional_write_never_follows_swapped_parent() {
-        use std::os::unix::fs::symlink;
-
         let root = temp_root("parent-swap");
         let home = root.join("home");
         let detached = root.join("detached");
@@ -1316,18 +1355,23 @@ mod bound_directory_tests {
             original,
             || {
                 std::fs::rename(&home, &detached).unwrap();
-                symlink(&outside, &home).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&outside, &home).unwrap();
+                #[cfg(windows)]
+                std::fs::rename(&outside, &home).unwrap();
             },
         )
         .unwrap();
 
         assert_eq!(outcome, ConditionalWriteOutcome::Written);
-        assert_eq!(std::fs::read(outside.join(name)).unwrap(), original);
+        assert_eq!(std::fs::read(home.join(name)).unwrap(), original);
         assert_eq!(std::fs::read(detached.join(name)).unwrap(), replacement);
+        #[cfg(unix)]
         std::fs::remove_file(&home).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn bound_child_directory_rejects_symlink() {
         use std::os::unix::fs::symlink;
@@ -1344,6 +1388,7 @@ mod bound_directory_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn bound_recovery_stays_with_original_directory() {
         use std::os::unix::fs::symlink;

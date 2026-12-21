@@ -7,6 +7,9 @@ import "@fontsource/ibm-plex-mono/500.css";
 import "@fontsource/ibm-plex-mono/600.css";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
+import { CURRENCY_EVENT, refreshCurrencyRates } from "./currency";
+import { drawQuotaIcon, getTrayMetric, quotaRows, quotaTooltip, selectQuota,
+  QUOTA_REQUEST, QUOTA_SNAPSHOT, type QuotaSnapshot, type TrayMetric } from "./live-quota";
 import {
   combine,
   EXTRA_USAGE_SOURCE_IDS,
@@ -34,6 +37,7 @@ import {
 import { freemodelAccountsPopoverCard } from "./freemodel-accounts-popover";
 import { elevenlabsKeysPopoverCard } from "./elevenlabs-keys-popover";
 import { codexAccountsPopoverCard } from "./codex-accounts-popover";
+import { CLAUDE_ACCOUNT_CHANGED_EVENT, claudeAccountsCard } from "./claude-accounts";
 import { CODEX_ACCOUNT_CHANGED_EVENT } from "./settings-codex-accounts";
 import {
   ANTIGRAVITY_ACCOUNT_CHANGED_EVENT,
@@ -576,6 +580,15 @@ function replaceProviderStatuses(statuses: ProviderStatus[]) {
   state.statuses = statuses;
   providerStatusStateRevision += 1;
   refreshQuotaAgendaPanelIfOpen();
+  void publishQuotaSnapshot();
+}
+
+function quotaSnapshot(): QuotaSnapshot {
+  return { statuses: state.statuses, stale: [...staleWarnings.keys()] };
+}
+
+function publishQuotaSnapshot() {
+  return emit(QUOTA_SNAPSHOT, quotaSnapshot()).catch(() => {});
 }
 
 /** Apply a `birdnion-provider-extras` payload: enrichment fields fill gaps
@@ -1304,7 +1317,10 @@ async function fitMainWindowToContent() {
   const natural = measurePopoverContentHeight(app);
   if (natural < 80) return;
 
-  const contentH = Math.ceil(natural);
+  const gutter = Number.parseFloat(
+    getComputedStyle(document.documentElement).getPropertyValue("--popover-shadow-gutter"),
+  ) || 0;
+  const contentH = Math.ceil(natural + 2 * gutter);
   const win = getCurrentWindow();
 
   // Outer and inner sizes are physical; convert their difference to logical px.
@@ -1345,7 +1361,7 @@ async function fitMainWindowToContent() {
   );
 
   try {
-    await win.setSize(new LogicalSize(POPOVER_WIDTH, targetInner));
+    await win.setSize(new LogicalSize(POPOVER_WIDTH + 2 * gutter, targetInner));
   } catch {
     // Browser/mock
   }
@@ -1356,7 +1372,7 @@ async function fitMainWindowToContent() {
     await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
     const footer = app.querySelector(".popover-footer") as HTMLElement | null;
     if (!footer) break;
-    const clip = footer.getBoundingClientRect().bottom - window.innerHeight;
+    const clip = footer.getBoundingClientRect().bottom + gutter - window.innerHeight;
     if (clip <= 0.5) break;
     try {
       const scale = await win.scaleFactor();
@@ -1378,6 +1394,7 @@ async function fitMainWindowToContent() {
 
 let fitWindowInFlight = false;
 let fitWindowPending = false;
+window.addEventListener("birdnion-popover-chrome", scheduleFitWindow);
 
 function waitForPopoverLayout(): Promise<void> {
   return new Promise((resolve) => {
@@ -1593,6 +1610,8 @@ function render() {
         getProviderBudgetUsd(sourceId));
       if (providerBudget) body.append(providerBudget);
     }
+    if (state.tab === "claude") body.append(claudeAccountsCard(false, scheduleFitWindow));
+
     // Codex: account switcher BELOW the cost chart (macOS CodexAccountsPopoverSection).
     if (state.tab === "codex") {
       body.append(aiCodingProfilePopoverCard(
@@ -2073,7 +2092,8 @@ async function buildTrayFrames(statuses: ProviderStatus[], hidden: Set<string>):
 
 function applyTrayFrame() {
   const tooltip = trayFrames.length
-    ? trayFrames.map((f) => f.tooltipPart).join(" · ")
+    ? (navigator.userAgent.includes("Windows")
+      ? trayFrames[0].tooltipPart : trayFrames.map((f) => f.tooltipPart).join(" · "))
     : "BirdNion";
   if (!trayFrames.length) {
     // Bird / logo-only frame — restore default app icon, clear title.
@@ -2119,6 +2139,30 @@ async function updateTrayTooltip(
   hidden: Set<string>,
   projectionSeq: number,
 ) {
+  if (navigator.userAgent.includes("Windows")) {
+    const size = await invoke<number>("windows_tray_icon_size").catch(() => 16);
+    const now = Date.now() / 1000;
+    void invoke("localize_live_quota_menu", { vietnamese: currentLang() === "vi" }).catch(() => {});
+    const snapshot = quotaSnapshot();
+    const rows = quotaRows({ ...snapshot, statuses: statuses.filter(s => !hidden.has(s.id)) }, now);
+    const metric = windowsTrayMetric ?? getTrayMetric();
+    const selected = selectQuota(rows, metric);
+    const enabled = windowsTrayEnabled ?? isShowTrayPercentEnabled();
+    const visible = selected.length ? selected : [undefined];
+    const frames = await Promise.all(visible.map(async row => ({
+      providerId: row?.status.id ?? "",
+      percentText: "",
+      tooltipPart: quotaTooltip(rows, now, currentLang() === "vi"),
+      iconPng: enabled ? await drawQuotaIcon(size, row) : null,
+    })));
+    if (projectionSeq !== trayProjectionSeq) return;
+    trayFrames = enabled ? frames : frames.slice(0, 1);
+    if (trayFrameIndex >= trayFrames.length) trayFrameIndex = 0;
+    applyTrayFrame();
+    if (trayFrames.length > 1) startTrayRotation();
+    else stopTrayRotation();
+    return;
+  }
   const built = await buildTrayFrames(statuses, hidden);
   if (projectionSeq !== trayProjectionSeq) return;
   const withIcons: TrayFrame[] = await Promise.all(
@@ -2134,6 +2178,9 @@ async function updateTrayTooltip(
   if (trayFrames.length > 1) startTrayRotation();
   else stopTrayRotation();
 }
+
+let windowsTrayMetric: TrayMetric | undefined;
+let windowsTrayEnabled: boolean | undefined;
 
 function refreshTrayTooltip(statuses: ProviderStatus[] = state.statuses): Promise<void> {
   const projectionSeq = ++trayProjectionSeq;
@@ -2306,7 +2353,11 @@ function observedProviderIds(): Set<string> {
 }
 
 function clearProviderIdentityState(providerId: string) {
-  replaceProviderStatuses(state.statuses.filter((status) => status.id !== providerId));
+  replaceProviderStatuses(state.statuses.flatMap((status) => {
+    if (status.id !== providerId) return [status];
+    if (providerId !== "claude") return [];
+    return [{ id: status.id, displayName: status.displayName, windows: [], lastUpdated: 0, pending: true }];
+  }));
   providerLanes.lane(providerId).resetSchedule();
   staleWarnings.delete(providerId);
   failureEpisode.delete(providerId);
@@ -2505,6 +2556,27 @@ async function publishCurrentProviderFetch(
           return false;
         }
         publish(currentRequestedIds, currentFresh, merged, isStillCurrent);
+        if (currentFresh.length) {
+          void invoke("observe_hooks", {
+            observations: currentFresh.map(status => ({
+              provider: status.id,
+              generation: identitySnapshot.get(status.id) ?? 0,
+              failed: Boolean(status.error),
+              windows: status.windows.map(window => {
+                const { warn, critical } = effectiveQuotaWarn(status.id, window.label);
+                return {
+                  label: window.label,
+                  usedPct: window.usedPct,
+                  windowMinutes: window.windowSeconds ? Math.floor(window.windowSeconds / 60) : null,
+                  used: window.allowance?.used,
+                  limit: window.allowance?.limit,
+                  resetAt: window.resetsAt,
+                  thresholds: [warn, critical],
+                };
+              }),
+            })),
+          }).catch(() => {});
+        }
         return true;
       },
     );
@@ -2693,6 +2765,7 @@ async function tick() {
   if (isSettingsWindow() || loadInFlight) return;
   // Reset/freshness copy advances with wall time even when no provider is due.
   refreshQuotaAgendaPanelIfOpen();
+  if (navigator.userAgent.includes("Windows")) void refreshTrayTooltip().catch(() => {});
   // Weekly Digest rides this existing cadence — evaluated even when no
   // provider quota is due this cycle (its own 7-day/in-flight gates decide).
   void checkWeeklyDigest().catch(() => {});
@@ -2845,10 +2918,12 @@ window.addEventListener("DOMContentLoaded", async () => {
   // Codex fetch, queued behind an existing load/tick/refetch when necessary.
   try {
     await awaitProviderCoordinatorListeners([
+      listen(CURRENCY_EVENT, () => render()),
       listen<UsageReport>(CODEX_USAGE_UPDATED_EVENT, (event) => {
         void codexUsageCompletionCoordinator.handleCompletion(event.payload);
       }),
       listen(CODEX_ACCOUNT_CHANGED_EVENT, onCodexAccountChanged),
+      listen(CLAUDE_ACCOUNT_CHANGED_EVENT, () => providerIdentityRefreshCoordinator.invalidateAndRefresh("claude")),
       listen(ANTIGRAVITY_ACCOUNT_CHANGED_EVENT, onAntigravityAccountChanged),
       listen<CopilotAccountChange>(COPILOT_ACCOUNT_CHANGED_EVENT, (event) =>
         onCopilotAccountChanged(event.payload)),
@@ -2870,9 +2945,15 @@ window.addEventListener("DOMContentLoaded", async () => {
   // Settings webview → main: tray-percent toggled. Must be a Tauri event —
   // Settings is a separate webview, so its `storage`/DOM events never arrive
   // here, and the rotation timer would keep repainting the percent frame.
-  void listen(TRAY_DISPLAY_CHANGED_EVENT, () => {
+  void listen<{ metric?: TrayMetric; enabled?: boolean }>(TRAY_DISPLAY_CHANGED_EVENT, ({ payload }) => {
+    if (payload?.metric) windowsTrayMetric = payload.metric;
+    if (typeof payload?.enabled === "boolean") windowsTrayEnabled = payload.enabled;
     onTrayDisplayPrefChanged();
   });
+  void listen(QUOTA_REQUEST, () => { void publishQuotaSnapshot(); });
+  void refreshCurrencyRates(() => invoke("display_currency_rates")).then(updated => {
+    if (updated) void emit(CURRENCY_EVENT).catch(() => {});
+  }).catch(() => {});
   void listen(HIDE_PERSONAL_INFO_CHANGED_EVENT, () => {
     refreshQuotaAgendaPanelIfOpen();
     if (state.tab !== "all") render();

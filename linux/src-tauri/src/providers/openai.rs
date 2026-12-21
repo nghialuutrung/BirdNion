@@ -162,6 +162,7 @@ pub fn parse_admin_status(
         last_updated: Utc::now().timestamp(),
         error: None,
         account_label: None,
+        claude_web: None,
         credits_remaining: None,
         reset_credits_available: None,
         signed_in_email: None,

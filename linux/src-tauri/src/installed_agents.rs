@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::platform::paths::home_with_env_override;
+
 /// Một agent trong catalog, đã kèm capability đã suy luận.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -219,10 +221,6 @@ const DESCRIPTORS: &[AgentDescriptor] = &[
     },
 ];
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
 /// `true` khi path là file thực thi thật (không tính alias/builtin của shell).
 fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
@@ -256,7 +254,7 @@ fn fallback_path_dirs(home: &Path) -> Vec<PathBuf> {
 fn which(binary: &str) -> Option<PathBuf> {
     let dirs: Vec<PathBuf> = match std::env::var_os("PATH") {
         Some(path_var) => std::env::split_paths(&path_var).collect(),
-        None => home_dir()
+        None => home_with_env_override()
             .map(|home| fallback_path_dirs(&home))
             .unwrap_or_default(),
     };
@@ -281,7 +279,7 @@ pub fn detect(
     provider_ids_with_quota: &[String],
     cost_totals_90d: &std::collections::HashMap<String, f64>,
 ) -> Vec<InstalledAgent> {
-    let home = match home_dir() {
+    let home = match home_with_env_override() {
         Some(h) => h,
         None => return Vec::new(),
     };
@@ -387,6 +385,7 @@ mod tests {
         std::fs::write(path, b"marker").unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn which_rejects_non_executable_files() {
         let dir = std::env::temp_dir().join(format!("birdnion-agents-{}", std::process::id()));
@@ -406,6 +405,30 @@ mod tests {
         assert!(dirs.contains(&PathBuf::from("/usr/bin")));
         assert!(dirs.contains(&home.join(".local/bin")));
         assert!(dirs.contains(&home.join(".cargo/bin")));
+    }
+
+    #[test]
+    fn detects_agents_from_windows_userprofile_without_home() {
+        use crate::platform::paths::{home_with_env_override_from, EnvMap, Platform};
+
+        let profile = temp_home("windows-userprofile");
+        touch(&profile.join(".claude.json"));
+        touch(&profile.join(".codex/sessions/session.jsonl"));
+        let mut env = EnvMap::from([("USERPROFILE".into(), profile.clone().into_os_string())]);
+
+        let home = home_with_env_override_from(&env, Platform::Windows).unwrap();
+        assert_eq!(home, profile);
+        let agents = detect_at(&home, &[], &Default::default());
+        assert!(agents.iter().any(|agent| agent.id == "claude"));
+        assert!(agents.iter().any(|agent| agent.id == "codex"));
+
+        let explicit = profile.join("override");
+        env.insert("HOME".into(), explicit.clone().into_os_string());
+        assert_eq!(
+            home_with_env_override_from(&env, Platform::Windows),
+            Some(explicit)
+        );
+        std::fs::remove_dir_all(profile).unwrap();
     }
 
     #[test]

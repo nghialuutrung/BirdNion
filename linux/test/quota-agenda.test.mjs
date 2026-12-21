@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 
 const NOW = 2_000_000_000;
@@ -82,9 +83,9 @@ const sidePanelStub = "\0quota-agenda-side-panel";
 const tauriCoreStub = "\0quota-agenda-tauri-core";
 const tauriEventStub = "\0quota-agenda-tauri-event";
 const server = await createServer({
-  root: new URL("..", import.meta.url).pathname,
+  root: fileURLToPath(new URL("..", import.meta.url)),
   configFile: false,
-  server: { middlewareMode: true, hmr: false },
+  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
   appType: "custom",
   optimizeDeps: { noDiscovery: true },
   ssr: { noExternal: ["@tauri-apps/api"] },
@@ -111,11 +112,11 @@ const server = await createServer({
     },
   }],
 });
+test.after(async () => server.close());
 const agenda = await server.ssrLoadModule("/src/quota-agenda.ts");
 const agendaPanel = await server.ssrLoadModule("/src/quota-agenda-panel.ts");
 const allAgents = await server.ssrLoadModule("/src/all-agents-sections.ts");
 const sidePanelState = await server.ssrLoadModule("/src/side-panel.ts");
-test.after(async () => server.close());
 
 test("Agenda selector uses the lowest primary quota and centralized flags", () => {
   const candidate = status("selector", [

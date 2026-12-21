@@ -21,10 +21,10 @@ fs.mkdirSync(OUT, { recursive: true });
 
 function daily(n, seedBase, modelName) {
   const out = [];
-  const today = new Date('2026-08-15T00:00:00Z');
+  const today = new Date();
   for (let i = n - 1; i >= 0; i--) {
     const d = new Date(today); d.setDate(d.getDate() - i);
-    const date = d.toISOString().slice(0, 10);
+    const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     const phase = (n - i) / n;
     const r = Math.abs(Math.sin(seedBase + i * 0.7));
     const active = r > (phase < 0.5 ? 0.34 : 0.06);
@@ -58,12 +58,13 @@ const codex = report(2, 'gpt-5.4');
 const grok = report(3, 'grok-5');
 
 const statuses = [
-  { id: 'claude', displayName: 'Claude', accountLabel: null, planName: 'Max 20x', windows: [
+  { id: 'claude', displayName: 'Claude', accountLabel: 'demo@example.test', planName: 'Max 20x', windows: [
     { label: '5h', usedPct: 82, remainingPct: 18, resetsAt: new Date(Date.now() + 2 * 3600e3).toISOString(), subtitle: null },
     { label: 'Weekly (all models)', usedPct: 36, remainingPct: 64, resetsAt: new Date(Date.now() + 4 * 86400e3).toISOString(), subtitle: null },
   ], error: null, cost: null, extras: null, updatedAt: new Date().toISOString() },
-  { id: 'codex', displayName: 'Codex', accountLabel: null, planName: null, windows: [
-    { label: '5h', usedPct: 24, remainingPct: 76, resetsAt: null, subtitle: null },
+  { id: 'codex', displayName: 'Codex', accountLabel: 'preview@example.test', planName: 'Pro', windows: [
+    { label: '5h', usedPct: 24, remainingPct: 76, resetsAt: new Date(Date.now() + 3 * 3600e3).toISOString(), subtitle: null },
+    { label: 'Weekly', usedPct: 62, remainingPct: 38, resetsAt: new Date(Date.now() + 3 * 86400e3).toISOString(), subtitle: null },
   ], error: null, cost: null, extras: null, updatedAt: new Date().toISOString() },
   { id: 'grok', displayName: 'Grok', accountLabel: null, planName: 'SuperGrok', windows: [
     { label: 'Session', usedPct: 58, remainingPct: 42, resetsAt: null, subtitle: null },
@@ -89,6 +90,17 @@ function installBridge(page) {
       claude_usage_report: async () => claude,
       codex_usage_report: async () => codex,
       grok_usage_report: async () => grok,
+      enabled_local_usage_source_ids: async () => ['claude', 'codex', 'grok'],
+      codex_active_id: async () => 'demo-codex',
+      codex_accounts_list: async () => ({
+        activeId: 'demo-codex',
+        accounts: [
+          { id: 'system', isSystem: true, email: 'local@example.test' },
+          { id: 'demo-codex', isSystem: false, email: 'preview@example.test' },
+        ],
+        quotaSnapshots: {},
+        settings,
+      }),
       provider_statuses: async () => statuses,
       claude_admin_usage: async () => null,
       get_settings: async () => settings,
@@ -102,7 +114,7 @@ function installBridge(page) {
       test_provider: async ({ id }) => statuses.find((s) => s.id === id) || statuses[0],
       provider_storage: async () => 0,
       format_storage_bytes: async ({ bytes }) => `${bytes} bytes`,
-      check_for_update: async () => null,
+      check_update: async () => null,
       get_version: async () => '1.6.0',
       open_settings_window: async () => null,
       quit_app: async () => null,
