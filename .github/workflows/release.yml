@@ -1,7 +1,7 @@
 name: release
 
-# Release lane: pushing code to the `release` branch publishes BOTH macOS and
-# Linux artifacts for the version recorded in source.
+# Release lane: pushing code to the `release` branch publishes macOS, Linux
+# and unsigned Windows x64 artifacts for the version recorded in source.
 #
 # Developer ritual:
 #   Scripts/bump-version.sh X.Y.Z          # on main — bumps all 5 version spots
@@ -340,4 +340,97 @@ jobs:
             linux/src-tauri/target/release/bundle/deb/*.deb
             linux/src-tauri/target/release/bundle/rpm/*.rpm
             linux/src-tauri/target/release/bundle/appimage/*.AppImage
+          fail_on_unmatched_files: true
+
+  windows:
+    needs: macos
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: linux
+    env:
+      RELEASE_TAG: v${{ needs.macos.outputs.version }}
+      GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+      HAPO_BASE_URL: ${{ secrets.HAPO_BASE_URL }}
+      HAPO_ME_URL: ${{ secrets.HAPO_ME_URL }}
+      HAPO_AUTH_TEMPLATE: ${{ secrets.HAPO_AUTH_TEMPLATE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: linux/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: linux/src-tauri
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Verify release version and build Windows x64 CLIProxyAPI
+        shell: bash
+        env:
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          [[ "${RELEASE_TAG#v}" == "$(node -p "require('./src-tauri/tauri.conf.json').version")" ]]
+          gh auth setup-git
+          git clone --depth 1 https://github.com/hapo-nghialuu/CLIProxyAPI-private.git "$RUNNER_TEMP/CLIProxyAPI"
+          git -C "$RUNNER_TEMP/CLIProxyAPI" rev-parse HEAD
+          CLIPROXYAPI_SOURCE="$RUNNER_TEMP/CLIProxyAPI" scripts/build-cliproxy.sh
+          pwsh -File scripts/verify-windows-pe.ps1 src-tauri/binaries/cliproxyapi.exe
+
+      - name: Test frontend and Rust
+        run: |
+          npm ci
+          npm test
+          cargo test --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Verify Windows release configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in HAPO_BASE_URL HAPO_ME_URL HAPO_AUTH_TEMPLATE; do
+            if [[ -z "${!name}" ]]; then
+              echo "Required GitHub Actions secret $name is missing" >&2
+              exit 1
+            fi
+          done
+          [[ "$HAPO_AUTH_TEMPLATE" == *'{token}'* ]]
+
+      - name: Build unsigned NSIS installer
+        run: |
+          cargo clean --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc -p birdnion --release
+          npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Verify Windows release binary and hash installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in HAPO_BASE_URL HAPO_ME_URL HAPO_AUTH_TEMPLATE; do
+            if ! grep -aFq -- "${!name}" src-tauri/target/x86_64-pc-windows-msvc/release/birdnion.exe; then
+              echo "$name was not baked into the release binary" >&2
+              exit 1
+            fi
+          done
+          cd src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis
+          for installer in *.exe; do
+            sha256sum "$installer" > "$installer.sha256"
+          done
+
+      - name: Upload NSIS installer to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            linux/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            linux/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sha256
           fail_on_unmatched_files: true
