@@ -88,6 +88,61 @@ final class CombinedUsageReportTests: XCTestCase {
         XCTAssertFalse(r.isEmpty)
     }
 
+    private func historyDocument(_ days: [CostHistoryStore.Source: [Int: (usd: Double, tokens: Int)]]
+    ) -> CostHistoryStore.Document {
+        var sources: [String: [String: CostHistoryStore.Day]] = [:]
+        for (source, byOffset) in days {
+            var keyed: [String: CostHistoryStore.Day] = [:]
+            for (offset, value) in byOffset {
+                keyed[CostHistoryStore.dayKey(day(offset), calendar: calendar)] = CostHistoryStore.Day(
+                    usd: value.usd, tokens: value.tokens,
+                    models: [CostHistoryStore.Model(name: "m-\(source.rawValue)", usd: value.usd, tokens: value.tokens)])
+            }
+            sources[source.rawValue] = keyed
+        }
+        return CostHistoryStore.Document(version: CostHistoryStore.version, sources: sources)
+    }
+
+    /// "All" reaches back past the 120-day report window through persisted
+    /// history, while days inside the window still come from the reports.
+    func testOlderHistoryExtendsWindowBeforeReportDays() {
+        let claude = claudeReport(daily: [claudeDay(0, usd: 2, tokens: 20)])
+        let codex = codexReport(daily: [codexDay(-1, usd: 3, tokens: 30)])
+        let history = historyDocument([
+            .claude: [-200: (5, 50), 0: (99, 990)],
+            .codex: [-150: (7, 70)],
+            .grok: [-300: (11, 110)],
+        ])
+
+        let r = CombinedUsageReport.build(claude: claude, codex: codex,
+                                          calendar: calendar, now: now,
+                                          olderHistory: history)
+
+        XCTAssertEqual(r.daily.count, 201)
+        XCTAssertEqual(r.daily.first?.date, day(-200))
+        XCTAssertEqual(r.daily.first?.claudeUSD ?? 0, 5, accuracy: 0.001)
+        let codexOld = r.daily.first { $0.date == day(-150) }
+        XCTAssertEqual(codexOld?.codexTokens, 70)
+        XCTAssertEqual(r.daily.last?.claudeUSD ?? 0, 2, accuracy: 0.001)
+        XCTAssertEqual(r.totalUSD, 5 + 7 + 2 + 3, accuracy: 0.001)
+        XCTAssertEqual(r.activeDays, 4)
+        XCTAssertTrue(r.daily.first?.models.contains { $0.name == "m-claude" } ?? false)
+    }
+
+    func testWithoutOlderHistoryWindowStaysAt120Days() {
+        let claude = claudeReport(daily: [claudeDay(0, usd: 2, tokens: 20)])
+        let recentOnly = historyDocument([.claude: [-10: (5, 50)]])
+
+        let plain = CombinedUsageReport.build(claude: claude, codex: nil,
+                                              calendar: calendar, now: now)
+        let recent = CombinedUsageReport.build(claude: claude, codex: nil,
+                                               calendar: calendar, now: now,
+                                               olderHistory: recentOnly)
+
+        XCTAssertEqual(plain.daily.count, 120)
+        XCTAssertEqual(recent, plain)
+    }
+
     private func devinReport(daily: [DevinCLIDailyUsage],
                              last30Tokens: Int = 0,
                              confidence: CostHistoryStore.UsageScanConfidence = .unavailable
