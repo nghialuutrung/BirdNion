@@ -1,6 +1,6 @@
 use std::{
     io,
-    process::{Child, Command},
+    process::{Child, ChildStdout, Command},
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +29,10 @@ impl OwnedChild {
             #[cfg(windows)]
             _job: job,
         })
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
     }
 
     pub fn is_running(&mut self) -> io::Result<bool> {

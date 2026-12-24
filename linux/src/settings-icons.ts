@@ -21,7 +21,15 @@ export type SettingsIconId =
   | "trash"
   | "sun.max"
   | "moon"
-  | "circle.lefthalf.filled";
+  | "circle.lefthalf.filled"
+  | "person.2"
+  | "person.badge.key"
+  | "checkmark.circle.fill"
+  | "arrow.left.arrow.right"
+  | "xmark"
+  | "plus"
+  | "exclamationmark.triangle"
+  | "chevron.up.chevron.down";
 
 /** Shared outline attrs — SF regular weight optical match at 20pt. */
 const O = 'fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"';
@@ -142,6 +150,32 @@ const PATHS: Record<SettingsIconId, string> = {
   "circle.lefthalf.filled": `
     <circle cx="12" cy="12" r="7.5" ${O}/>
     <path d="M12 4.5a7.5 7.5 0 0 0 0 15Z" fill="currentColor" stroke="none"/>`,
+
+  // Claude account menu (macOS AccountMenu* views)
+  "person.2": `
+    <circle cx="9" cy="8.6" r="3.1" ${O}/>
+    <path ${O} d="M3.2 18.6c0-3.1 2.6-5 5.8-5s5.8 1.9 5.8 5"/>
+    <path ${O} d="M15.2 5.8a3 3 0 0 1 0 5.6M17.2 14.1c2.2.6 3.6 2.2 3.6 4.5"/>`,
+  "person.badge.key": `
+    <circle cx="9.4" cy="8" r="3.4" ${O}/>
+    <path ${O} d="M3.2 19c0-3.4 2.8-5.4 6.2-5.4.9 0 1.7.1 2.5.4"/>
+    <circle cx="17.2" cy="13.6" r="2.5" ${O}/>
+    <path ${O} d="M17.2 16.1v4.7M17.2 18.8h1.9"/>`,
+  "checkmark.circle.fill": `
+    <path d="M12 2.6a9.4 9.4 0 1 0 0 18.8 9.4 9.4 0 0 0 0-18.8Zm4.6 6.9-5.1 6.6a1 1 0 0 1-1.5.1l-2.6-2.6a1 1 0 1 1 1.4-1.4l1.8 1.8 4.4-5.7a1 1 0 1 1 1.6 1.2Z" fill="currentColor" stroke="none"/>`,
+  "arrow.left.arrow.right": `
+    <path ${O} d="M4 8.2h15.4M15.6 4.4l3.8 3.8-3.8 3.8"/>
+    <path ${O} d="M20 15.8H4.6M8.4 12l-3.8 3.8 3.8 3.8"/>`,
+  xmark: `
+    <path ${O} d="M6 6l12 12M18 6L6 18"/>`,
+  plus: `
+    <path ${O} d="M12 5v14M5 12h14"/>`,
+  "exclamationmark.triangle": `
+    <path ${O} d="M10.7 4.6 3.3 17.4a1.5 1.5 0 0 0 1.3 2.3h14.8a1.5 1.5 0 0 0 1.3-2.3L13.3 4.6a1.5 1.5 0 0 0-2.6 0Z"/>
+    <path ${O} d="M12 9.6v4.2"/>
+    <circle cx="12" cy="16.6" r=".95" fill="currentColor" stroke="none"/>`,
+  "chevron.up.chevron.down": `
+    <path ${O} d="M7.5 9.2 12 4.7l4.5 4.5M7.5 14.8l4.5 4.5 4.5-4.5"/>`,
 };
 
 export function settingsIcon(id: SettingsIconId, className = "sw-icon"): SVGSVGElement {

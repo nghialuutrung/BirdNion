@@ -14,6 +14,7 @@ import {
   isStatusChecksEnabled,
 } from "./settings-about";
 import { logoMark } from "./logos";
+import { windowLabelText } from "./window-label";
 
 /** Same name as `PROVIDERS_CHANGED_EVENT` in settings-tab (avoid circular import). */
 const PROVIDERS_CHANGED_EVENT = "birdnion-providers-changed";
@@ -168,6 +169,11 @@ function relativeUpdated(ts: number | null | undefined): string | null {
   return t("time.hoursAgo", { n: Math.floor(seconds / 3600) });
 }
 
+/** "Updated {time}", without doubling up when `time` already says "just updated". */
+export function updatedCaption(time: string): string {
+  return time === t("time.justUpdated") ? time : t("lastUpdated", { time });
+}
+
 export function quotaTone(remaining: number): "ok" | "warning" | "critical" {
   if (remaining <= 20) return "critical";
   if (remaining <= 50) return "warning";
@@ -268,7 +274,7 @@ function antigravityAllAccountsBlock(rows: AntigravityAccountQuota[]): HTMLEleme
 
     for (const win of row.windows) {
       const line = el("div", "aag-row");
-      line.append(el("span", "aag-win", win.label.toUpperCase()));
+      line.append(el("span", "aag-win", windowLabelText(win.label).toUpperCase()));
       const track = el("div", "aag-track");
       const fill = el("div", `aag-fill ${quotaTone(win.remainingPct)}`);
       fill.style.width = `${Math.max(0, Math.min(100, win.remainingPct))}%`;
@@ -285,7 +291,7 @@ function antigravityAllAccountsBlock(rows: AntigravityAccountQuota[]): HTMLEleme
 function windowRow(win: QuotaWindow): HTMLElement {
   const row = el("div", "window-row");
   const head = el("div", "window-head");
-  head.append(el("span", "window-label", win.label.toUpperCase()));
+  head.append(el("span", "window-label", windowLabelText(win.label).toUpperCase()));
   head.append(el("span", `window-pct ${quotaTone(win.remainingPct)}`, `${win.remainingPct}%`));
   const track = el("div", "window-track");
   const fill = el("div", `window-fill ${quotaTone(win.remainingPct)}`);
@@ -312,7 +318,7 @@ function windowRow(win: QuotaWindow): HTMLElement {
 function quotaSummaryStrip(status: ProviderStatus): HTMLElement {
   const lowest = lowestWindow(status);
   const strip = el("div", "quota-summary");
-  const winLabel = (lowest?.label ?? status.displayName).toUpperCase();
+  const winLabel = (lowest ? windowLabelText(lowest.label) : status.displayName).toUpperCase();
   const eyebrow = `${t("popover.lowestQuota").toUpperCase()} · ${winLabel}`;
   strip.append(el("div", "quota-summary-label", eyebrow));
   const row = el("div", "quota-summary-row");
@@ -607,7 +613,7 @@ function staleQuotaBanner(warning: StaleQuotaWarning, onRetry?: () => void): HTM
 
   banner.append(el("div", "provider-stale-cause", t(`staleQuota.cause.${warning.kind}`)));
   const updated = relativeUpdated(warning.lastGoodUpdated);
-  if (updated) banner.append(el("div", "provider-stale-meta", t("lastUpdated", { time: updated })));
+  if (updated) banner.append(el("div", "provider-stale-meta", updatedCaption(updated)));
   return banner;
 }
 

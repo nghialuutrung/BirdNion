@@ -14,16 +14,20 @@
 //! account files (single-user local machine data, not meant to roam), but do
 //! share the exact same `settings.json` schema/keys.
 //!
-//! `codex login` (interactive OAuth in a browser) is not spawned here — CLI
-//! login flows are out of scope for this port. "Lưu account hiện tại" (save
-//! current account) instead promotes the current system login into a new
-//! managed account by copying `auth.json`, mirroring `promoteSystem()`.
+//! Switching from the popover menu (`switch_cli`) also installs the managed
+//! login into `~/.codex/auth.json`, as macOS does. From then on that file is
+//! the live copy: quota is read from it, and `sync_cli` copies rotated tokens
+//! back into the managed home. Two copies refreshed independently would
+//! invalidate each other's refresh token.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+use crate::claude_accounts::hidden;
 use crate::config;
 use crate::platform::atomic_file::{BoundDirectory, DirectoryIdentity};
 use crate::providers::{self, ProviderStatus};
@@ -36,6 +40,13 @@ static AUTH_FILE_REVISIONS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 const MAX_ACCOUNT_STATE_BYTES: usize = 8 * 1024 * 1024;
 const AUTH_FILE_NAME: &str = "auth.json";
+const SYSTEM_BACKUP_NAME: &str = "auth.json.birdnion-orig";
+const LOGIN_DIR_PREFIX: &str = "codex-login-";
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const NO_SYSTEM_LOGIN: &str = "Chưa có đăng nhập hệ thống (~/.codex) để chuyển thành managed.";
+/// Shown translated by the account menu.
+const DUPLICATE_ACCOUNT: &str = "duplicate-account";
+static LOGIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +103,10 @@ struct Entry {
 struct Stored {
     #[serde(default)]
     accounts: Vec<Entry>,
+    /// Managed account whose login is installed in `~/.codex` (macOS
+    /// `codexCLISwitchedAccount`). `None` while the CLI has its own login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli_account: Option<String>,
 }
 
 /// Last observed quota and health for one Codex account. Quota values are
@@ -107,6 +122,8 @@ pub struct AccountQuotaSnapshot {
     pub last_checked: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
 }
 
 fn support_dir() -> Option<PathBuf> {
@@ -291,6 +308,7 @@ pub fn save_snapshot(account_id: &str, status: &ProviderStatus) -> Result<(), St
             last_checked: status.last_updated,
             error_kind: providers::error_classifier::classify(Some(raw_error))
                 .map(|kind| kind.key_suffix().to_string()),
+            plan: previous.plan,
         }
     } else if let Some(window) = lowest {
         AccountQuotaSnapshot {
@@ -298,6 +316,7 @@ pub fn save_snapshot(account_id: &str, status: &ProviderStatus) -> Result<(), St
             remaining_pct: Some(window.remaining_pct.clamp(0, 100)),
             last_checked: status.last_updated,
             error_kind: None,
+            plan: status.plan_name.clone().or_else(|| status.plan_type.clone()),
         }
     } else {
         AccountQuotaSnapshot {
@@ -477,6 +496,17 @@ fn selection_for_id_checked(id: String) -> Result<ActiveSelection, String> {
     }
     let home = validated_active_managed_home(&id)
         .ok_or_else(|| "Không thể xác minh account Codex đang hoạt động".to_string())?;
+    if cli_id().as_deref() == Some(id.as_str()) {
+        let system = system_selection();
+        let installed = system.auth_directory.as_ref().and_then(read_login);
+        let managed = read_login(&home.directory);
+        if matches!((installed, managed), (Some(a), Some(b)) if same_login(&a, &b)) {
+            return Ok(ActiveSelection {
+                account_id: id,
+                ..system
+            });
+        }
+    }
     Ok(ActiveSelection {
         account_id: id,
         auth_path: Some(home.path.join(AUTH_FILE_NAME)),
@@ -628,11 +658,15 @@ fn load_stored_for_mutation() -> Result<Stored, String> {
 }
 
 fn persist(entries: &[Entry]) -> Result<(), String> {
-    let path = metadata_path().ok_or_else(|| "Không xác định được thư mục cấu hình".to_string())?;
-    let stored = Stored {
+    persist_stored(&Stored {
         accounts: entries.to_vec(),
-    };
-    let json = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
+        cli_account: load_stored_for_mutation()?.cli_account,
+    })
+}
+
+fn persist_stored(stored: &Stored) -> Result<(), String> {
+    let path = metadata_path().ok_or_else(|| "Không xác định được thư mục cấu hình".to_string())?;
+    let json = serde_json::to_string_pretty(stored).map_err(|e| e.to_string())?;
     crate::platform::atomic_file::write_private_json_atomic::<Stored>(&path, json.as_bytes())
         .map_err(|e| e.to_string())
 }
@@ -692,7 +726,19 @@ pub fn managed_accounts() -> Vec<CodexAccount> {
 /// Pure reconciliation: drop a managed account whose email matches one
 /// already listed (case-insensitive) so the same identity isn't shown twice.
 /// Accounts with an unknown email are always kept. Unit-tested.
-pub fn reconcile(system: CodexAccount, managed: Vec<CodexAccount>) -> Vec<CodexAccount> {
+pub fn reconcile(
+    system: CodexAccount,
+    mut managed: Vec<CodexAccount>,
+    installed: Option<&str>,
+) -> Vec<CodexAccount> {
+    // The system login is then only a mirror of the installed account.
+    let mirrored = managed
+        .iter()
+        .position(|account| Some(account.id.as_str()) == installed);
+    let system = match mirrored {
+        Some(index) => managed.remove(index),
+        None => system,
+    };
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(email) = system.email.as_deref() {
         seen.insert(email.to_lowercase());
@@ -711,13 +757,19 @@ pub fn reconcile(system: CodexAccount, managed: Vec<CodexAccount>) -> Vec<CodexA
 
 pub fn all_accounts() -> Vec<CodexAccount> {
     let system_path = system_auth_path();
+    let managed = managed_accounts();
+    // Signed out of the CLI: there is no system account to offer.
+    let signed_in = system_path.as_deref().is_some_and(Path::is_file);
+    if !signed_in && !managed.is_empty() {
+        return managed;
+    }
     let system = CodexAccount {
         id: SYSTEM_ID.to_string(),
         email: system_path.as_deref().and_then(email_of),
         is_system: true,
         home_path: None,
     };
-    reconcile(system, managed_accounts())
+    reconcile(system, managed, cli_id().as_deref())
 }
 
 /// Copies the current system `~/.codex/auth.json` into a new managed home so
@@ -729,8 +781,12 @@ pub fn promote_system() -> Result<CodexAccount, String> {
 }
 
 fn promote_system_after_staging(after_staging: impl FnOnce()) -> Result<CodexAccount, String> {
-    let _guard = ACCOUNT_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries = load_stored_for_mutation()?.accounts;
+    let _guard = lock_store();
+    promote_system_locked(after_staging)
+}
+
+fn promote_system_locked(after_staging: impl FnOnce()) -> Result<CodexAccount, String> {
+    load_stored_for_mutation()?;
     let system_selection = system_selection();
     let system_directory = system_selection
         .auth_directory
@@ -738,9 +794,30 @@ fn promote_system_after_staging(after_staging: impl FnOnce()) -> Result<CodexAcc
         .ok_or_else(|| "Không xác định được thư mục Codex hệ thống".to_string())?;
     let source = read_auth_file_guarded_at(system_directory, MAX_ACCOUNT_STATE_BYTES)
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| {
-            "Chưa có đăng nhập hệ thống (~/.codex) để chuyển thành managed.".to_string()
-        })?;
+        .ok_or_else(|| NO_SYSTEM_LOGIN.to_string())?;
+    // Metadata is the promotion commit point. Hold the same CAS lock as a
+    // provider refresh while revalidating the exact source revision + bytes,
+    // so either the refresh wins and this staged home is discarded, or this
+    // promotion commits from a source that is still current.
+    store_login_locked(&source.bytes, after_staging, |commit| {
+        with_current_auth_file_at(
+            &source.directory,
+            MAX_ACCOUNT_STATE_BYTES,
+            source.revision,
+            &source.bytes,
+            commit,
+        )
+    })
+}
+
+/// Creates a managed account holding `login`. `guarded` runs the metadata
+/// commit, or returns `None` when the login is no longer current.
+fn store_login_locked(
+    login: &[u8],
+    after_staging: impl FnOnce(),
+    guarded: impl FnOnce(&mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<Option<()>>,
+) -> Result<CodexAccount, String> {
+    let mut entries = load_stored_for_mutation()?.accounts;
     let id = uuid_v4();
     let root = ensure_accounts_root()?;
     let home = root.join(&id);
@@ -763,7 +840,7 @@ fn promote_system_after_staging(after_staging: impl FnOnce()) -> Result<CodexAcc
         crate::platform::atomic_file::write_private_json_atomic_if_matches_at::<serde_json::Value>(
             &destination_binding.home,
             OsStr::new(AUTH_FILE_NAME),
-            &source.bytes,
+            login,
             None,
         );
     if !matches!(
@@ -784,7 +861,7 @@ fn promote_system_after_staging(after_staging: impl FnOnce()) -> Result<CodexAcc
 
     let account = CodexAccount {
         id: id.clone(),
-        email: email_from_auth_bytes(&source.bytes),
+        email: email_from_auth_bytes(login),
         is_system: false,
         home_path: Some(home.to_string_lossy().to_string()),
     };
@@ -799,24 +876,14 @@ fn promote_system_after_staging(after_staging: impl FnOnce()) -> Result<CodexAcc
         home_device: Some(home_device),
         home_inode: Some(home_inode),
     });
-    // Metadata is the promotion commit point. Hold the same CAS lock as a
-    // provider refresh while revalidating the exact source revision + bytes,
-    // so either the refresh wins and this staged home is discarded, or this
-    // promotion commits from a source that is still current.
-    let committed = with_current_auth_file_at(
-        &source.directory,
-        MAX_ACCOUNT_STATE_BYTES,
-        source.revision,
-        &source.bytes,
-        || {
-            if !managed_binding_is_current(&id, &destination_binding) {
-                return Err(std::io::Error::other(
-                    "Codex account root/home đã đổi trước metadata commit",
-                ));
-            }
-            persist(&entries).map_err(std::io::Error::other)
-        },
-    );
+    let committed = guarded(&mut || {
+        if !managed_binding_is_current(&id, &destination_binding) {
+            return Err(std::io::Error::other(
+                "Codex account root/home đã đổi trước metadata commit",
+            ));
+        }
+        persist(&entries).map_err(std::io::Error::other)
+    });
     match committed {
         Ok(Some(())) => Ok(account),
         Ok(None) => Err(cleanup_uncommitted_managed_binding(
@@ -879,7 +946,11 @@ fn remove_with_stage_hook(id: &str, after_metadata_commit: impl FnOnce()) -> Res
     if id == SYSTEM_ID {
         return Ok(());
     }
-    let _guard = ACCOUNT_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_store();
+    sync_cli_locked()?;
+    if cli_id().as_deref() == Some(id) {
+        uninstall_locked()?;
+    }
     let original_entries = load_stored_for_mutation()?.accounts;
     let matching_entry = original_entries.iter().find(|entry| entry.id == id);
     let bound_home = if let Some(entry) = matching_entry {
@@ -917,10 +988,8 @@ fn remove_with_stage_hook(id: &str, after_metadata_commit: impl FnOnce()) -> Res
             post_commit_errors.push(format!("không thể dọn credential: {error}"));
         }
     }
-    if active_id() == id {
-        if let Err(error) = set_active(SYSTEM_ID) {
-            post_commit_errors.push(format!("không thể lưu account fallback: {error}"));
-        }
+    if let Err(error) = select_visible_account() {
+        post_commit_errors.push(format!("không thể lưu account fallback: {error}"));
     }
     if let Err(error) = prune_snapshot(id) {
         post_commit_errors.push(format!("không thể xóa quota snapshot: {error}"));
@@ -932,6 +1001,430 @@ fn remove_with_stage_hook(id: &str, after_metadata_commit: impl FnOnce()) -> Res
         ));
     }
     Ok(())
+}
+
+// MARK: - Codex CLI login
+
+fn lock_store() -> std::sync::MutexGuard<'static, ()> {
+    ACCOUNT_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Managed account currently installed in `~/.codex`, if any.
+pub fn cli_id() -> Option<String> {
+    load_stored().cli_account
+}
+
+fn set_cli_locked(id: Option<&str>) -> Result<(), String> {
+    let mut stored = load_stored_for_mutation()?;
+    stored.cli_account = id.map(str::to_string);
+    persist_stored(&stored)
+}
+
+fn read_login(directory: &BoundDirectory) -> Option<Vec<u8>> {
+    read_auth_file_guarded_at(directory, MAX_ACCOUNT_STATE_BYTES)
+        .ok()
+        .flatten()
+        .map(|file| file.bytes)
+}
+
+/// Whether two `auth.json` documents provably belong to one Codex login.
+/// Without an account id or email, only identical files qualify.
+fn same_login(left: &[u8], right: &[u8]) -> bool {
+    if left == right {
+        return true;
+    }
+    let account_id = |bytes: &[u8]| {
+        serde_json::from_slice::<serde_json::Value>(bytes)
+            .ok()?
+            .pointer("/tokens/account_id")?
+            .as_str()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+    };
+    if let (Some(left), Some(right)) = (account_id(left), account_id(right)) {
+        return left == right;
+    }
+    matches!(
+        (email_from_auth_bytes(left), email_from_auth_bytes(right)),
+        (Some(left), Some(right)) if left.eq_ignore_ascii_case(&right)
+    )
+}
+
+fn last_refresh(bytes: &[u8]) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    chrono::DateTime::parse_from_rfc3339(json.get("last_refresh")?.as_str()?).ok()
+}
+
+/// Replaces one login file, but only while it still holds `expected`.
+fn write_login(
+    directory: &BoundDirectory,
+    name: &str,
+    login: &[u8],
+    expected: Option<&[u8]>,
+) -> Result<(), String> {
+    use crate::platform::atomic_file::{
+        write_private_json_atomic_if_matches_at, ConditionalWriteOutcome,
+    };
+    let outcome = write_private_json_atomic_if_matches_at::<serde_json::Value>(
+        directory,
+        OsStr::new(name),
+        login,
+        expected,
+    )
+    .map_err(|error| error.to_string())?;
+    if name == AUTH_FILE_NAME {
+        invalidate_auth_directory(directory);
+    }
+    match outcome {
+        ConditionalWriteOutcome::Written => Ok(()),
+        ConditionalWriteOutcome::Conflict => {
+            Err("Đăng nhập Codex vừa thay đổi; vui lòng thử lại.".to_string())
+        }
+    }
+}
+
+fn system_directory() -> Result<BoundDirectory, String> {
+    if let Some(directory) = system_selection().auth_directory {
+        return Ok(directory);
+    }
+    let home = validated_system_home()
+        .ok_or_else(|| "Không xác định được thư mục Codex hệ thống".to_string())?;
+    if !home.exists() {
+        std::fs::create_dir_all(&home).map_err(|error| error.to_string())?;
+    }
+    system_selection()
+        .auth_directory
+        .ok_or_else(|| "Không xác định được thư mục Codex hệ thống".to_string())
+}
+
+/// Copies tokens the CLI (or BirdNion) rotated in `~/.codex` back into the
+/// installed account's own home. When someone signed the CLI in to another
+/// account or out, BirdNion stops tracking it and leaves both files alone.
+pub fn sync_cli() {
+    if cli_id().is_some() {
+        let _guard = lock_store();
+        let _ = sync_cli_locked();
+    }
+}
+
+fn sync_cli_locked() -> Result<(), String> {
+    let Some(id) = load_stored_for_mutation()?.cli_account else {
+        return Ok(());
+    };
+    let installed = system_selection()
+        .auth_directory
+        .as_ref()
+        .and_then(read_login);
+    // Caught while the CLI is still writing the file: look again next time.
+    if installed
+        .as_deref()
+        .is_some_and(|login| serde_json::from_slice::<serde_json::Value>(login).is_err())
+    {
+        return Ok(());
+    }
+    let managed = validated_active_managed_home(&id)
+        .and_then(|home| read_login(&home.directory).map(|login| (home.directory, login)));
+    match (&installed, managed) {
+        (Some(live), Some((directory, stored))) if same_login(live, &stored) => {
+            if *live != stored {
+                write_login(&directory, AUTH_FILE_NAME, live, Some(&stored))?;
+            }
+            Ok(())
+        }
+        _ => {
+            set_cli_locked(None)?;
+            if installed.is_some() && active_id() == id {
+                set_active(SYSTEM_ID)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Makes `id` the account of the Codex CLI and the one BirdNion reads quota
+/// from. Returns whether `~/.codex/auth.json` changed.
+pub fn switch_cli(id: &str) -> Result<bool, String> {
+    let _guard = lock_store();
+    sync_cli_locked()?;
+    let installed = cli_id();
+    let changed = if id == SYSTEM_ID {
+        if installed.is_some() {
+            restore_system_locked()?;
+        }
+        installed.is_some()
+    } else if installed.as_deref() == Some(id) {
+        false
+    } else {
+        install_locked(id, installed.is_none())?;
+        true
+    };
+    set_active(id)?;
+    Ok(changed)
+}
+
+fn install_locked(id: &str, replaces_own_login: bool) -> Result<(), String> {
+    let missing = || "Không tìm thấy tài khoản đã chọn.".to_string();
+    let directory = system_directory()?;
+    let current = read_auth_file_guarded_at(&directory, MAX_ACCOUNT_STATE_BYTES)
+        .map_err(|error| error.to_string())?
+        .map(|file| file.bytes);
+    if let Some(login) = current.as_deref().filter(|_| replaces_own_login) {
+        // Nothing is overwritten until the CLI's own login is kept twice: in
+        // a backup beside it and as an account that can be switched back to.
+        back_up_system_login(&directory, login)?;
+        keep_system_login_locked(login)?;
+    }
+    // Read after `keep_system_login_locked`, which may have updated it.
+    let home = validated_active_managed_home(id).ok_or_else(missing)?;
+    let login = read_login(&home.directory).ok_or_else(missing)?;
+    if current.as_deref() != Some(login.as_slice()) {
+        write_login(&directory, AUTH_FILE_NAME, &login, current.as_deref())?;
+    }
+    set_cli_locked(Some(id))
+}
+
+fn back_up_system_login(directory: &BoundDirectory, login: &[u8]) -> Result<(), String> {
+    let previous = read_system_backup(directory)?;
+    if previous.as_deref() == Some(login) {
+        return Ok(());
+    }
+    write_login(directory, SYSTEM_BACKUP_NAME, login, previous.as_deref())
+}
+
+fn read_system_backup(directory: &BoundDirectory) -> Result<Option<Vec<u8>>, String> {
+    crate::platform::atomic_file::read_regular_file_bounded_at(
+        directory,
+        OsStr::new(SYSTEM_BACKUP_NAME),
+        MAX_ACCOUNT_STATE_BYTES,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Every managed account signed in as `login`, with its directory and file.
+fn managed_logins_like(login: &[u8]) -> Result<Vec<(BoundDirectory, Vec<u8>)>, String> {
+    Ok(load_stored_for_mutation()?
+        .accounts
+        .iter()
+        .filter_map(|entry| {
+            let directory = validated_active_managed_home(&entry.id)?.directory;
+            let stored = read_login(&directory)?;
+            same_login(&stored, login).then_some((directory, stored))
+        })
+        .collect())
+}
+
+fn keep_system_login_locked(login: &[u8]) -> Result<(), String> {
+    let copies = managed_logins_like(login)?;
+    if copies.is_empty() {
+        return promote_system_locked(|| {}).map(drop);
+    }
+    for (directory, stored) in copies {
+        let newer = match (last_refresh(login), last_refresh(&stored)) {
+            (Some(system), Some(managed)) => system > managed,
+            _ => stored != login,
+        };
+        if newer {
+            write_login(&directory, AUTH_FILE_NAME, login, Some(&stored))?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts the CLI's own login back. The backup may hold tokens that were
+/// rotated since, so a newer managed copy of the same login wins.
+fn restore_system_locked() -> Result<(), String> {
+    let directory = system_directory()?;
+    let mut login = read_system_backup(&directory)?.ok_or_else(|| NO_SYSTEM_LOGIN.to_string())?;
+    for (_, stored) in managed_logins_like(&login)? {
+        if last_refresh(&stored) > last_refresh(&login) {
+            login = stored;
+        }
+    }
+    let current = read_login(&directory);
+    if current.as_deref() != Some(login.as_slice()) {
+        write_login(&directory, AUTH_FILE_NAME, &login, current.as_deref())?;
+    }
+    set_cli_locked(None)
+}
+
+/// Before the installed account is removed: back to the CLI's own login, or
+/// signed out when there never was one.
+fn uninstall_locked() -> Result<(), String> {
+    if read_system_backup(&system_directory()?)?.is_some() {
+        return restore_system_locked();
+    }
+    set_aside_system_login()?;
+    set_cli_locked(None)
+}
+
+/// Moves `~/.codex/auth.json` to a dated backup beside it.
+fn set_aside_system_login() -> Result<(), String> {
+    let directory = system_directory()?;
+    let Some(login) = read_auth_file_guarded_at(&directory, MAX_ACCOUNT_STATE_BYTES)
+        .map_err(|error| error.to_string())?
+        .map(|file| file.bytes)
+    else {
+        return Ok(());
+    };
+    let stamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ");
+    let name = format!("auth.json.birdnion-removed-{stamp}-{}", &uuid_v4()[..8]);
+    write_login(&directory, &name, &login, None)?;
+    invalidate_auth_directory(&directory);
+    directory
+        .remove_file_if_present(OsStr::new(AUTH_FILE_NAME))
+        .map_err(|error| error.to_string())
+}
+
+/// Removes the CLI's own login from the list (macOS `removeSystemLogin`).
+pub fn remove_system_login() -> Result<(), String> {
+    let _guard = lock_store();
+    sync_cli_locked()?;
+    if managed_accounts().is_empty() {
+        return Err("Không thể xóa tài khoản duy nhất.".to_string());
+    }
+    set_aside_system_login()?;
+    set_cli_locked(None)?;
+    prune_snapshot(SYSTEM_ID)?;
+    select_visible_account()
+}
+
+/// Falls back to the first listed account when the active one is gone.
+fn select_visible_account() -> Result<(), String> {
+    let accounts = all_accounts();
+    let active = active_id();
+    match accounts.first() {
+        Some(first) if !accounts.iter().any(|account| account.id == active) => {
+            set_active(&first.id)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Signs a new account in through `codex login` in the browser and stores it.
+/// Blocks until the login ends. It runs in a home of its own, so the CLI's
+/// current login and the files Codex leaves behind stay out of the way.
+pub fn add_account() -> Result<(), String> {
+    let _login = LOGIN_LOCK
+        .try_lock()
+        .map_err(|_| "Đang chờ một đăng nhập Codex khác.".to_string())?;
+    load_stored_for_mutation()?;
+    let binary = codex_binary()
+        .ok_or_else(|| "Không tìm thấy lệnh `codex`. Cài Codex CLI trước.".to_string())?;
+    let support =
+        support_dir().ok_or_else(|| "Không xác định được thư mục cấu hình".to_string())?;
+    remove_login_leftovers(&support);
+    let home = support.join(format!("{LOGIN_DIR_PREFIX}{}", uuid_v4()));
+    let login = run_login(&binary, &home);
+    let _ = std::fs::remove_dir_all(&home);
+    add_login(&login?)
+}
+
+/// A login interrupted by quitting BirdNion leaves its directory behind.
+fn remove_login_leftovers(support: &Path) {
+    for entry in std::fs::read_dir(support).into_iter().flatten().flatten() {
+        let ours = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(LOGIN_DIR_PREFIX);
+        if ours && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn add_login(login: &[u8]) -> Result<(), String> {
+    let _guard = lock_store();
+    sync_cli_locked()?;
+    let email = email_from_auth_bytes(login);
+    let listed = all_accounts().into_iter().any(|account| {
+        matches!((&account.email, &email), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+    });
+    if listed || !managed_logins_like(login)?.is_empty() {
+        return Err(DUPLICATE_ACCOUNT.to_string());
+    }
+    store_login_locked(login, || {}, |commit| commit().map(Some))?;
+    select_visible_account()
+}
+
+fn run_login(binary: &Path, home: &Path) -> Result<Vec<u8>, String> {
+    let failed = || "Đăng nhập không hoàn tất.".to_string();
+    crate::platform::atomic_file::ensure_private_directory(home)
+        .map_err(|error| error.to_string())?;
+    std::fs::write(
+        home.join("config.toml"),
+        "cli_auth_credentials_store = \"file\"\n",
+    )
+    .map_err(|error| error.to_string())?;
+    // Not an `OwnedChild`: its job object would also close a browser window
+    // that `codex login` was the first to open.
+    let mut child = hidden(Command::new(binary))
+        .arg("login")
+        .env("CODEX_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + LOGIN_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(failed());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    if !status.success() {
+        return Err(failed());
+    }
+    crate::platform::atomic_file::read_regular_file_bounded(
+        &home.join(AUTH_FILE_NAME),
+        MAX_ACCOUNT_STATE_BYTES,
+    )
+    .ok()
+    .flatten()
+    .ok_or_else(failed)
+}
+
+/// PATH first, then the copy the ChatGPT desktop app installs for itself.
+fn codex_binary() -> Option<PathBuf> {
+    let installed = crate::platform::executable::resolve_executable("codex");
+    #[cfg(windows)]
+    let installed = installed.or_else(|| {
+        newest_codex(&PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"OpenAI\Codex\bin"))
+    });
+    installed
+}
+
+/// Newest `<root>/<build>/codex.exe`; an update leaves older builds behind.
+#[cfg(any(windows, test))]
+fn newest_codex(root: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join("codex.exe"))
+        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+        .max()
+        .map(|(_, path)| path)
+}
+
+/// Codex keeps the login in memory in a background `codex app-server`. Ending
+/// it (and its code-mode host) makes the next `codex` read the new one.
+pub fn restart_app_server() {
+    #[cfg(windows)]
+    if let Ok(powershell) = crate::claude_accounts::windows_powershell() {
+        let script = "Get-CimInstance Win32_Process -Filter 'Name LIKE ''codex%''' | Where-Object { $_.Name -eq 'codex-code-mode-host.exe' -or ($_.Name -eq 'codex.exe' -and $_.CommandLine -match '\\sapp-server(\\s|$)') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }";
+        let mut command = hidden(Command::new(powershell));
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        let _ = crate::claude_accounts::output_within(command, Duration::from_secs(10));
+    }
+    #[cfg(unix)]
+    for pattern in ["[c]odex app-server", "[c]odex-code-mode-host"] {
+        let _ = Command::new("pkill").args(["-f", pattern]).status();
+    }
 }
 
 fn ensure_accounts_root() -> Result<PathBuf, String> {
@@ -1241,7 +1734,7 @@ mod tests {
                 home_path: Some("/y".into()),
             },
         ];
-        let out = reconcile(system, managed);
+        let out = reconcile(system, managed, None);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].id, "2");
     }
@@ -1268,7 +1761,7 @@ mod tests {
                 home_path: Some("/y".into()),
             },
         ];
-        let out = reconcile(system, managed);
+        let out = reconcile(system, managed, None);
         assert_eq!(out.len(), 3);
     }
 
@@ -1321,6 +1814,230 @@ mod tests {
         std::env::remove_var("BIRDNION_CONFIG");
         std::env::remove_var("CODEX_HOME");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn login(email: &str, refresh_token: &str, refreshed: &str) -> Vec<u8> {
+        use base64::Engine;
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({ "email": email }).to_string());
+        serde_json::to_vec(&serde_json::json!({
+            "tokens": {
+                "access_token": "at",
+                "refresh_token": refresh_token,
+                "id_token": format!("e30.{claims}.sig"),
+                "account_id": format!("acct-{email}"),
+            },
+            "last_refresh": refreshed,
+        }))
+        .unwrap()
+    }
+
+    const EARLY: &str = "2026-12-01T00:00:00Z";
+    const LATE: &str = "2026-12-02T00:00:00Z";
+
+    /// Runs `body` with a Codex home and BirdNion config of its own. The
+    /// closure gets the path of the CLI's `auth.json`.
+    fn with_codex_home(tag: &str, system: Option<&[u8]>, body: impl FnOnce(&Path)) {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = temp_config_dir(tag);
+        let codex_home = base.join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let auth = codex_home.join(AUTH_FILE_NAME);
+        if let Some(login) = system {
+            std::fs::write(&auth, login).unwrap();
+        }
+        std::env::set_var("BIRDNION_CONFIG", base.join("settings.json"));
+        std::env::set_var("CODEX_HOME", &codex_home);
+        body(&auth);
+        std::env::remove_var("BIRDNION_CONFIG");
+        std::env::remove_var("CODEX_HOME");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn id_of(email: &str) -> String {
+        managed_accounts()
+            .into_iter()
+            .find(|account| account.email.as_deref() == Some(email))
+            .unwrap()
+            .id
+    }
+
+    fn managed_login(id: &str) -> Vec<u8> {
+        std::fs::read(home_dir_for_account(id).unwrap().join(AUTH_FILE_NAME)).unwrap()
+    }
+
+    fn emails() -> Vec<String> {
+        all_accounts()
+            .into_iter()
+            .filter_map(|account| account.email)
+            .collect()
+    }
+
+    #[test]
+    fn switching_installs_the_login_and_keeps_the_previous_one() {
+        let first = login("a@x.test", "a1", EARLY);
+        with_codex_home("cli-switch", Some(&first), |auth| {
+            let second = login("b@x.test", "b1", EARLY);
+            add_login(&second).unwrap();
+            let b = id_of("b@x.test");
+            assert_eq!(emails(), ["a@x.test", "b@x.test"]);
+
+            assert!(switch_cli(&b).unwrap());
+            assert_eq!(std::fs::read(auth).unwrap(), second);
+            assert_eq!(
+                std::fs::read(auth.with_file_name(SYSTEM_BACKUP_NAME)).unwrap(),
+                first
+            );
+            assert_eq!((cli_id(), active_id()), (Some(b.clone()), b.clone()));
+            // The previous login became an account; the mirror row is hidden.
+            assert_eq!(emails(), ["b@x.test", "a@x.test"]);
+            let a = id_of("a@x.test");
+            assert_eq!(managed_login(&a), first);
+
+            assert!(!switch_cli(&b).unwrap(), "already installed");
+            assert!(switch_cli(&a).unwrap());
+            assert_eq!(std::fs::read(auth).unwrap(), first);
+            assert_eq!(managed_accounts().len(), 2);
+        });
+    }
+
+    #[test]
+    fn quota_reads_the_installed_file_and_rotated_tokens_are_kept() {
+        with_codex_home("cli-sync", Some(&login("a@x.test", "a1", EARLY)), |auth| {
+            add_login(&login("b@x.test", "b1", EARLY)).unwrap();
+            let b = id_of("b@x.test");
+            switch_cli(&b).unwrap();
+            let selection = active_selection_checked().unwrap();
+            assert_eq!(selection.account_id, b);
+            assert_eq!(selection.auth_path, system_auth_path());
+
+            let rotated = login("b@x.test", "b2", LATE);
+            std::fs::write(auth, &rotated).unwrap();
+            switch_cli(&id_of("a@x.test")).unwrap();
+            assert_eq!(managed_login(&b), rotated);
+        });
+    }
+
+    #[test]
+    fn signing_the_cli_in_elsewhere_stops_tracking_without_mixing_logins() {
+        with_codex_home("cli-external", Some(&login("a@x.test", "a1", EARLY)), |auth| {
+            let second = login("b@x.test", "b1", EARLY);
+            add_login(&second).unwrap();
+            let b = id_of("b@x.test");
+            switch_cli(&b).unwrap();
+            let external = login("c@x.test", "c1", LATE);
+            std::fs::write(auth, &external).unwrap();
+
+            sync_cli();
+            assert_eq!((cli_id(), active_id()), (None, SYSTEM_ID.to_string()));
+            assert_eq!(managed_login(&b), second);
+            assert_eq!(std::fs::read(auth).unwrap(), external);
+
+            // The new CLI login is kept in turn before the next switch.
+            switch_cli(&b).unwrap();
+            assert_eq!(managed_login(&id_of("c@x.test")), external);
+        });
+    }
+
+    #[test]
+    fn a_half_written_login_does_not_stop_tracking() {
+        with_codex_home("cli-partial", Some(&login("a@x.test", "a1", EARLY)), |auth| {
+            add_login(&login("b@x.test", "b1", EARLY)).unwrap();
+            let b = id_of("b@x.test");
+            switch_cli(&b).unwrap();
+            std::fs::write(auth, b"{\"tokens\":").unwrap();
+            sync_cli();
+            assert_eq!((cli_id(), active_id()), (Some(b.clone()), b));
+        });
+    }
+
+    #[test]
+    fn a_stale_saved_copy_is_refreshed_before_it_is_needed() {
+        with_codex_home("cli-stale", Some(&login("a@x.test", "a1", EARLY)), |auth| {
+            let a = promote_system().unwrap().id;
+            let rotated = login("a@x.test", "a2", LATE);
+            std::fs::write(auth, &rotated).unwrap();
+            add_login(&login("b@x.test", "b1", EARLY)).unwrap();
+            switch_cli(&id_of("b@x.test")).unwrap();
+            assert_eq!(managed_login(&a), rotated);
+            assert_eq!(managed_accounts().len(), 2);
+        });
+    }
+
+    #[test]
+    fn removing_the_installed_account_restores_the_previous_login() {
+        let first = login("a@x.test", "a1", EARLY);
+        with_codex_home("cli-remove", Some(&first), |auth| {
+            add_login(&login("b@x.test", "b1", EARLY)).unwrap();
+            let b = id_of("b@x.test");
+            switch_cli(&b).unwrap();
+            remove(&b).unwrap();
+            assert_eq!(std::fs::read(auth).unwrap(), first);
+            assert_eq!((cli_id(), active_id()), (None, SYSTEM_ID.to_string()));
+            assert_eq!(emails(), ["a@x.test"]);
+        });
+    }
+
+    #[test]
+    fn a_machine_without_a_cli_login_can_add_switch_and_remove() {
+        with_codex_home("cli-none", None, |auth| {
+            let only = login("b@x.test", "b1", EARLY);
+            add_login(&only).unwrap();
+            let b = id_of("b@x.test");
+            assert_eq!(active_id(), b);
+            switch_cli(&b).unwrap();
+            assert_eq!(std::fs::read(auth).unwrap(), only);
+            remove(&b).unwrap();
+            assert!(!auth.exists());
+            assert_eq!((cli_id(), active_id()), (None, SYSTEM_ID.to_string()));
+        });
+    }
+
+    #[test]
+    fn removing_the_system_login_sets_it_aside() {
+        let first = login("a@x.test", "a1", EARLY);
+        with_codex_home("system-remove", Some(&first), |auth| {
+            assert!(remove_system_login().is_err(), "the only account stays");
+            add_login(&login("b@x.test", "b1", EARLY)).unwrap();
+            remove_system_login().unwrap();
+            assert!(!auth.exists());
+            let kept = std::fs::read_dir(auth.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().contains("birdnion-removed-"))
+                .unwrap();
+            assert_eq!(std::fs::read(kept.path()).unwrap(), first);
+            assert_eq!(active_id(), id_of("b@x.test"));
+        });
+    }
+
+    #[test]
+    fn an_account_already_listed_is_not_added_twice() {
+        with_codex_home("add-duplicate", Some(&login("a@x.test", "a1", EARLY)), |_| {
+            let again = login("A@x.test", "a2", LATE);
+            assert_eq!(add_login(&again), Err(DUPLICATE_ACCOUNT.to_string()));
+            assert!(managed_accounts().is_empty());
+        });
+    }
+
+    #[test]
+    fn newest_bundled_codex_wins_and_login_leftovers_are_removed() {
+        let base = temp_config_dir("codex-binary");
+        for (name, age) in [("new", 0), ("old", 3600)] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            let file = std::fs::File::create(base.join(name).join("codex.exe")).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        }
+        assert_eq!(
+            newest_codex(&base),
+            Some(base.join("new").join("codex.exe"))
+        );
+        std::fs::create_dir_all(base.join("codex-login-x")).unwrap();
+        remove_login_leftovers(&base);
+        assert!(!base.join("codex-login-x").exists());
+        assert!(base.join("old").exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

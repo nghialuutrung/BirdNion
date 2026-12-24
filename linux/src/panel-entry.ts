@@ -12,6 +12,7 @@ import { CURRENCY_EVENT } from "./currency";
 import { t } from "./i18n";
 import { initTheme } from "./theme";
 import { logoMark } from "./logos";
+import { windowLabelText } from "./window-label";
 import {
   USAGE_SOURCE_IDS, combinedDaySourceUsage, isKiroSyntheticAggregate,
   usd, tokens as tokensLabel, tokensShort, dayLabel,
@@ -250,7 +251,7 @@ function agentPanel(payload: Extract<PanelPayload, { kind: "agent" }>): HTMLElem
   function quotaWindowRow(win: AgentQuotaWindow): HTMLElement {
     const tone = win.remainingPct < 20 ? "tone-critical" : "tone-ok";
     const row = el("div", "panel-quota-row");
-    row.append(el("span", "panel-quota-label", win.label.toUpperCase()));
+    row.append(el("span", "panel-quota-label", windowLabelText(win.label).toUpperCase()));
     const track = el("span", "panel-quota-track");
     const fill = el("span", `panel-quota-fill ${tone}`);
     fill.style.width = `${Math.max(0, Math.min(100, win.remainingPct))}%`;

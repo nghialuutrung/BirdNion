@@ -312,7 +312,7 @@ fn response(command: &str, args: &Value, now: DateTime<Local>) -> Result<Value, 
         "claude_account_action" => {
             let mut state = CLAUDE_PROFILE.lock().map_err(|_| "Demo state unavailable")?;
             match (args["action"].as_str(), args["value"].as_str()) {
-                (Some("list"), _) => {}
+                (Some("list" | "refresh"), _) => {}
                 (Some("switch"), Some("system")) => state.0 = "system",
                 (Some("switch"), Some("studio")) => state.0 = "studio",
                 (Some("switch"), Some("research")) => state.0 = "research",
@@ -322,16 +322,23 @@ fn response(command: &str, args: &Value, now: DateTime<Local>) -> Result<Value, 
             }
             json!({
                 "activeId": state.0, "allowResume": state.1, "wrapperCommand": null,
+                "wrapperInstalled": true, "backendName": null, "createdId": null,
                 "accounts": [
-                    {"id": "system", "label": "system"},
-                    {"id": "studio", "label": "Studio · studio@example.test"},
-                    {"id": "research", "label": "Research · research@example.test"}
+                    {"id": "system", "label": "system", "loggedIn": true,
+                     "email": "local@example.test", "orgName": null,
+                     "subscriptionType": "pro", "quotaRemaining": 87},
+                    {"id": "studio", "label": "Studio", "loggedIn": true,
+                     "email": "studio@example.test", "orgName": "Studio",
+                     "subscriptionType": "max", "quotaRemaining": 48},
+                    {"id": "research", "label": "Research", "loggedIn": true,
+                     "email": "research@example.test", "orgName": "Research",
+                     "subscriptionType": "team", "quotaRemaining": 12}
                 ]
             })
         }
         "codex_active_id" => json!("demo-codex"),
         "codex_accounts_list" => json!({
-            "activeId": "demo-codex", "settings": settings(),
+            "activeId": "demo-codex", "cliId": "demo-codex", "settings": settings(),
             "accounts": [
                 {"id": "system", "isSystem": true, "email": "local@example.test"},
                 {"id": "demo-codex", "isSystem": false, "email": SOURCES[1].3}
@@ -417,6 +424,9 @@ mod tests {
         for command in [
             "save_settings",
             "codex_account_switch",
+            "codex_account_switch_cli",
+            "codex_account_add",
+            "codex_account_remove_system",
             "cli_proxy_prepare",
             "set_autostart",
             "unknown",
@@ -425,7 +435,7 @@ mod tests {
             assert!(response(command, &Value::Null, Local::now()).is_err());
         }
         let now = Local::now();
-        for action in ["create", "archive", "wrapper"] {
+        for action in ["create", "archive", "wrapper", "add", "login", "remove", "terminal"] {
             assert!(response("claude_account_action", &json!({"action": action}), now).is_err());
         }
         let switch = |value| {
