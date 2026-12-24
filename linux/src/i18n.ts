@@ -503,6 +503,110 @@ const STRINGS: Record<string, { vi: string; en: string }> = {
   },
   // Popover Codex accounts card (macOS popover.accounts / provider.* parity)
   popoverAccounts: { vi: "Tài khoản", en: "Accounts" },
+  "provider.systemAccount": {
+    vi: "Tài khoản hệ thống",
+    en: "System account",
+  },
+  "provider.accountGeneric": {
+    vi: "Tài khoản",
+    en: "Account",
+  },
+  "acctMenu.switchTo": {
+    vi: "Bấm để chuyển CLI sang {name}",
+    en: "Tap to switch the CLI to {name}",
+  },
+  "acctMenu.chipHelp": {
+    vi: "Chuyển tài khoản",
+    en: "Switch account",
+  },
+  "acctMenu.inUse": {
+    vi: "Đang dùng",
+    en: "In use",
+  },
+  "acctMenu.default": {
+    vi: "Mặc định",
+    en: "Default",
+  },
+  "acctMenu.add": {
+    vi: "Thêm tài khoản",
+    en: "Add account",
+  },
+  "acctMenu.singleHint": {
+    vi: "Có nhiều tài khoản? Thêm vào để chuyển nhanh khi một tài khoản hết quota.",
+    en: "Have more accounts? Add them to switch fast when one runs out of quota.",
+  },
+  "acctMenu.waiting": {
+    vi: "Đang chờ đăng nhập…",
+    en: "Waiting for sign-in…",
+  },
+  "acctMenu.waitingHint": {
+    vi: "Hoàn tất đăng nhập trong trình duyệt vừa mở.",
+    en: "Finish signing in in the browser that just opened.",
+  },
+  "acctMenu.cancel": {
+    vi: "Huỷ",
+    en: "Cancel",
+  },
+  "acctMenu.remove": {
+    vi: "Xoá",
+    en: "Remove",
+  },
+  "acctMenu.removeConfirm": {
+    vi: "Xoá {name} khỏi BirdNion?",
+    en: "Remove {name} from BirdNion?",
+  },
+  "acctMenu.removeHelp": {
+    vi: "Xoá tài khoản",
+    en: "Remove account",
+  },
+  "acctMenu.loginRequired": {
+    vi: "Cần đăng nhập lại",
+    en: "Sign-in required",
+  },
+  "acctMenu.login": {
+    vi: "Đăng nhập",
+    en: "Sign in",
+  },
+  "acctMenu.duplicate": {
+    vi: "Tài khoản này đã có trong danh sách.",
+    en: "This account is already in the list.",
+  },
+  "acctMenu.claudeFooter": {
+    vi: "Theo tài khoản đang chọn",
+    en: "Follows selected account",
+  },
+  "acctMenu.claudeFooterOff": {
+    vi: "Chưa theo tài khoản đang chọn",
+    en: "Not following selected account",
+  },
+  "acctMenu.enableTerminal": {
+    vi: "Bật cho Terminal",
+    en: "Enable for Terminal",
+  },
+  "acctMenu.quotaOnly": {
+    vi: "Chỉ xem quota",
+    en: "Quota only",
+  },
+  "acctMenu.terminalPrompt": {
+    vi: "Cho lệnh claude trong Terminal dùng luôn tài khoản này? BirdNion sẽ thêm vài dòng vào {file}.",
+    en: "Let the claude command in Terminal use this account too? BirdNion will add a few lines to {file}.",
+  },
+  "acctMenu.backendNotice": {
+    vi: "Claude Code đang dùng backend {name}, nên tài khoản Claude chưa có tác dụng. Chuyển backend về Claude chính thức để dùng.",
+    en: "Claude Code is using the {name} backend, so Claude accounts have no effect. Switch the backend to official Claude to use them.",
+  },
+  "acctMenu.policyBlocked": {
+    vi: "Windows đang chặn script PowerShell nên chưa bật được. Chạy lệnh này trong PowerShell rồi thử lại: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
+    en: "Windows blocks PowerShell scripts, so this can't be enabled yet. Run this in PowerShell, then try again: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
+  },
+  "acctMenu.codexFooter": {
+    vi: "Áp dụng ngay",
+    en: "Applies right away",
+  },
+  "provider.removeSystemAccountMessage": {
+    vi: "File ~/.codex/auth.json sẽ được chuyển sang bản backup để bạn có thể đăng nhập lại.",
+    en: "The ~/.codex/auth.json file will be moved to a backup so you can sign in again.",
+  },
   codexAccountSystemManaged: { vi: "Hệ thống · ~/.codex", en: "System · ~/.codex" },
   codexAccountAppManaged: { vi: "Quản lý bởi app", en: "Managed by app" },
   codexAccountQuotaMissing: {

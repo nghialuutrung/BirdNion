@@ -5,6 +5,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
+import type { CodexAccount, CodexAccountState } from "./codex-account-model";
 import { t } from "./i18n";
 import type { Settings } from "./settings-provider-detail";
 import {
@@ -18,7 +19,7 @@ async function notifyCodexAccountChanged(): Promise<void> {
   await emit(CODEX_ACCOUNT_CHANGED_EVENT);
 }
 
-async function performCodexAccountMutation<T>(operation: () => Promise<T>): Promise<T> {
+export async function performCodexAccountMutation<T>(operation: () => Promise<T>): Promise<T> {
   await notifyCodexAccountChanged();
   try {
     return await operation();
@@ -34,13 +35,9 @@ function el(tag: string, className: string, text?: string): HTMLElement {
   return node;
 }
 
-type CodexAccount = { id: string; email?: string | null; isSystem: boolean; homePath?: string | null };
-type CodexAccountsState = SettingsSnapshotState<Settings> & {
-  accounts: CodexAccount[];
-  activeId: string;
-};
+export type CodexAccountsState = SettingsSnapshotState<Settings> & CodexAccountState;
 
-async function notifySettingsChanged(state: CodexAccountsState): Promise<void> {
+export async function notifySettingsChanged(state: CodexAccountsState): Promise<void> {
   await emit(SETTINGS_SNAPSHOT_CHANGED_EVENT, state.settings);
 }
 

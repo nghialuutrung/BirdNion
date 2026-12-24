@@ -33,11 +33,14 @@ import {
   type QuotaWindow,
   StaleQuotaWarning,
   type ProviderRemediationTarget,
+  updatedCaption,
 } from "./provider-tab";
+import { windowLabelText } from "./window-label";
 import { freemodelAccountsPopoverCard } from "./freemodel-accounts-popover";
 import { elevenlabsKeysPopoverCard } from "./elevenlabs-keys-popover";
-import { codexAccountsPopoverCard } from "./codex-accounts-popover";
-import { CLAUDE_ACCOUNT_CHANGED_EVENT, claudeAccountsCard } from "./claude-accounts";
+import { CLAUDE_ACCOUNT_CHANGED_EVENT } from "./claude-accounts";
+import { claudeAccountStrip } from "./claude-account-menu";
+import { codexAccountStrip } from "./codex-account-menu";
 import { CODEX_ACCOUNT_CHANGED_EVENT } from "./settings-codex-accounts";
 import {
   ANTIGRAVITY_ACCOUNT_CHANGED_EVENT,
@@ -1148,7 +1151,7 @@ function popoverFooter(): HTMLElement {
     } else if (footerShowingSources && sources.length > 0) {
       slot.append(footerSourceRow(sources));
     } else if (caption) {
-      slot.append(el("span", "footer-updated", t("lastUpdated", { time: caption })));
+      slot.append(el("span", "footer-updated", updatedCaption(caption)));
     }
   };
   paintSlot();
@@ -1537,12 +1540,18 @@ function render() {
   } else {
     const status = state.statuses.find((s) => s.id === state.tab);
     if (status) {
-      body.append(providerCard(
+      const stack = providerCard(
         status,
         () => { void refetchProvider(status.id); },
         (target) => openSettings("providers", status.id, target),
         staleWarningFor(status.id),
-      ));
+      );
+      // Account switcher right under the header (macOS AccountSwitchStrip).
+      if (status.id === "claude" || status.id === "codex") {
+        const strip = status.id === "claude" ? claudeAccountStrip : codexAccountStrip;
+        stack.querySelector(".provider-header-card")?.after(strip(scheduleFitWindow));
+      }
+      body.append(stack);
       void claudeCodeQuickApplyCard(status, () => openSettings("claudeCode"))
         .then((card) => {
           // Insert after the full provider stack (header + body cards).
@@ -1610,18 +1619,12 @@ function render() {
         getProviderBudgetUsd(sourceId));
       if (providerBudget) body.append(providerBudget);
     }
-    if (state.tab === "claude") body.append(claudeAccountsCard(false, scheduleFitWindow));
 
-    // Codex: account switcher BELOW the cost chart (macOS CodexAccountsPopoverSection).
     if (state.tab === "codex") {
       body.append(aiCodingProfilePopoverCard(
         "codex",
         () => scheduleFitWindow(),
         () => openSettings("claudeCode"),
-      ));
-      body.append(codexAccountsPopoverCard(
-        () => scheduleFitWindow(),
-        () => { providerIdentityRefreshCoordinator.ensureRefresh("codex"); },
       ));
     }
 
@@ -1655,7 +1658,9 @@ function checkQuotaWarnings(statuses: ProviderStatus[]) {
             notified = true;
             void invoke("notify", {
               title: `BirdNion — ${s.displayName}`,
-              body: `${w.label}: còn ${w.remainingPct}% quota.`,
+              body: currentLang() === "vi"
+                ? `${w.label}: còn ${w.remainingPct}% quota.`
+                : `${windowLabelText(w.label)}: ${w.remainingPct}% quota left.`,
             }).catch(() => {});
           }
         } else if (w.remainingPct > pct + 5) {
@@ -2152,7 +2157,7 @@ async function updateTrayTooltip(
     const frames = await Promise.all(visible.map(async row => ({
       providerId: row?.status.id ?? "",
       percentText: "",
-      tooltipPart: quotaTooltip(rows, now, currentLang() === "vi"),
+      tooltipPart: quotaTooltip(rows, now, currentLang() === "vi", windowLabelText),
       iconPng: enabled ? await drawQuotaIcon(size, row) : null,
     })));
     if (projectionSeq !== trayProjectionSeq) return;

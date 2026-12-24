@@ -833,6 +833,7 @@ async fn fetch_phases(
     operations: &dyn CodexOperations,
     include_extras: bool,
 ) -> ProviderStatus {
+    codex_accounts::sync_cli();
     for _ in 0..2 {
         let selection = match codex_accounts::active_selection_checked() {
             Ok(selection) => selection,

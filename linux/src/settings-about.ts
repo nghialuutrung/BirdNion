@@ -446,8 +446,7 @@ export async function aboutSection(): Promise<HTMLElement> {
     a.addEventListener("click", () => { void openUrl(url).catch(() => {}); });
     linksBody.append(a);
   });
-  // brew install row (copy command)
-  linksBody.append(el("div", "sw-row-divider"));
+  // brew install row (copy command) — Homebrew does not exist on Windows
   const brewRow = el("div", "sw-row about-brew-row");
   const brewText = el("div", "sw-row-text");
   brewText.append(el("div", "sw-row-title", t("aboutBrewInstall")));
@@ -461,7 +460,9 @@ export async function aboutSection(): Promise<HTMLElement> {
     }).catch(() => {});
   });
   brewRow.append(brewText, copyBtn);
-  linksBody.append(brewRow);
+  if (!navigator.userAgent.includes("Windows")) {
+    linksBody.append(el("div", "sw-row-divider"), brewRow);
+  }
   linksCard.append(linksBody);
   linksGroup.append(linksCard);
   page.append(linksGroup);
