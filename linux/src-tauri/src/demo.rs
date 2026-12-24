@@ -338,7 +338,7 @@ fn response(command: &str, args: &Value, now: DateTime<Local>) -> Result<Value, 
         }
         "codex_active_id" => json!("demo-codex"),
         "codex_accounts_list" => json!({
-            "activeId": "demo-codex", "settings": settings(),
+            "activeId": "demo-codex", "cliId": "demo-codex", "settings": settings(),
             "accounts": [
                 {"id": "system", "isSystem": true, "email": "local@example.test"},
                 {"id": "demo-codex", "isSystem": false, "email": SOURCES[1].3}
@@ -424,6 +424,9 @@ mod tests {
         for command in [
             "save_settings",
             "codex_account_switch",
+            "codex_account_switch_cli",
+            "codex_account_add",
+            "codex_account_remove_system",
             "cli_proxy_prepare",
             "set_autostart",
             "unknown",

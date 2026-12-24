@@ -254,6 +254,8 @@
  "acctMenu.terminalPrompt": "터미널의 claude 명령도 이 계정을 사용할까요? BirdNion이 {file}에 몇 줄을 추가합니다.",
  "acctMenu.backendNotice": "Claude Code가 {name} 백엔드를 사용 중이라 Claude 계정이 적용되지 않습니다. 공식 Claude 백엔드로 바꾸면 사용할 수 있습니다.",
  "acctMenu.policyBlocked": "Windows가 PowerShell 스크립트를 차단하고 있어 아직 켤 수 없습니다. PowerShell에서 이 명령을 실행한 뒤 다시 시도하세요: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
+ "acctMenu.codexFooter": "즉시 적용",
+ "provider.removeSystemAccountMessage": "다시 로그인할 수 있도록 ~/.codex/auth.json 파일을 백업으로 옮깁니다.",
  "codexAccountSystemManaged": "시스템 · ~/.codex",
  "codexAccountAppManaged": "앱에서 관리",
  "codexAccountRemoveTitle": "{name}을(를) 제거할까요?",

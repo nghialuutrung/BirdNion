@@ -254,6 +254,8 @@
  "acctMenu.terminalPrompt": "ターミナルの claude コマンドでもこのアカウントを使いますか？BirdNion が {file} に数行追加します。",
  "acctMenu.backendNotice": "Claude Code は {name} バックエンドを使用中のため、Claude アカウントは効きません。公式 Claude に戻すと使えます。",
  "acctMenu.policyBlocked": "Windows が PowerShell スクリプトをブロックしているため、まだ有効にできません。PowerShell で次のコマンドを実行してから再試行してください：Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
+ "acctMenu.codexFooter": "すぐに適用",
+ "provider.removeSystemAccountMessage": "再度サインインできるように ~/.codex/auth.json ファイルをバックアップに移動します。",
  "codexAccountSystemManaged": "システム · ~/.codex",
  "codexAccountAppManaged": "アプリで管理",
  "codexAccountRemoveTitle": "{name} を削除しますか？",

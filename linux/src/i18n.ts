@@ -599,6 +599,14 @@ const STRINGS: Record<string, { vi: string; en: string }> = {
     vi: "Windows đang chặn script PowerShell nên chưa bật được. Chạy lệnh này trong PowerShell rồi thử lại: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
     en: "Windows blocks PowerShell scripts, so this can't be enabled yet. Run this in PowerShell, then try again: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
   },
+  "acctMenu.codexFooter": {
+    vi: "Áp dụng ngay",
+    en: "Applies right away",
+  },
+  "provider.removeSystemAccountMessage": {
+    vi: "File ~/.codex/auth.json sẽ được chuyển sang bản backup để bạn có thể đăng nhập lại.",
+    en: "The ~/.codex/auth.json file will be moved to a backup so you can sign in again.",
+  },
   codexAccountSystemManaged: { vi: "Hệ thống · ~/.codex", en: "System · ~/.codex" },
   codexAccountAppManaged: { vi: "Quản lý bởi app", en: "Managed by app" },
   codexAccountQuotaMissing: {

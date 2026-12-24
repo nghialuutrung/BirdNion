@@ -1360,6 +1360,8 @@ async fn claude_code_profile_remove_env(profile_id: String) -> Result<bool, Stri
 struct CodexAccountsState {
     accounts: Vec<codex_accounts::CodexAccount>,
     active_id: String,
+    /// Managed account installed in the Codex CLI; `None` for its own login.
+    cli_id: Option<String>,
     quota_snapshots: HashMap<String, codex_accounts::AccountQuotaSnapshot>,
     settings: config::Settings,
 }
@@ -1383,9 +1385,11 @@ async fn claude_account_action(
 
 #[tauri::command]
 fn codex_accounts_list() -> CodexAccountsState {
+    codex_accounts::sync_cli();
     CodexAccountsState {
         accounts: codex_accounts::all_accounts(),
         active_id: codex_accounts::active_id(),
+        cli_id: codex_accounts::cli_id(),
         quota_snapshots: codex_accounts::quota_snapshots(),
         settings: config::load(),
     }
@@ -1404,6 +1408,38 @@ fn codex_account_save_current() -> Result<CodexAccountsState, String> {
 #[tauri::command]
 fn codex_account_switch(id: String) -> Result<CodexAccountsState, String> {
     codex_accounts::set_active(&id)?;
+    Ok(codex_accounts_list())
+}
+
+/// Popover menu: installs the account in the Codex CLI and reads quota from
+/// it, then restarts the background server that caches the old login.
+#[tauri::command]
+async fn codex_account_switch_cli(id: String) -> Result<CodexAccountsState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if codex_accounts::switch_cli(&id)? {
+            codex_accounts::restart_app_server();
+        }
+        Ok(codex_accounts_list())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+/// Runs `codex login` for a new account; resolves once the browser is done.
+#[tauri::command]
+async fn codex_account_add() -> Result<CodexAccountsState, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        codex_accounts::add_account()?;
+        Ok(codex_accounts_list())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+/// Moves the CLI's own login aside so it is no longer listed.
+#[tauri::command]
+fn codex_account_remove_system() -> Result<CodexAccountsState, String> {
+    codex_accounts::remove_system_login()?;
     Ok(codex_accounts_list())
 }
 
@@ -2486,6 +2522,9 @@ pub fn run() {
             codex_accounts_list,
             codex_account_save_current,
             codex_account_switch,
+            codex_account_switch_cli,
+            codex_account_add,
+            codex_account_remove_system,
             codex_account_remove,
             antigravity_accounts_list,
             antigravity_account_add,

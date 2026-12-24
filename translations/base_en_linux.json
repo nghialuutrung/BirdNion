@@ -254,6 +254,8 @@
  "acctMenu.terminalPrompt": "Let the claude command in Terminal use this account too? BirdNion will add a few lines to {file}.",
  "acctMenu.backendNotice": "Claude Code is using the {name} backend, so Claude accounts have no effect. Switch the backend to official Claude to use them.",
  "acctMenu.policyBlocked": "Windows blocks PowerShell scripts, so this can't be enabled yet. Run this in PowerShell, then try again: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
+ "acctMenu.codexFooter": "Applies right away",
+ "provider.removeSystemAccountMessage": "The ~/.codex/auth.json file will be moved to a backup so you can sign in again.",
  "codexAccountSystemManaged": "System · ~/.codex",
  "codexAccountAppManaged": "Managed by app",
  "codexAccountRemoveTitle": "Remove {name}?",

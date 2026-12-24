@@ -2,6 +2,7 @@
 // `ClaudeAccountMenuModel` (QuotaPanel.swift). No Tauri or DOM imports, so the
 // sign-in flow can be tested with fakes.
 
+import type { AccountEntry } from "./account-menu";
 import { t } from "./i18n";
 
 export type ClaudeAccount = {
@@ -24,17 +25,6 @@ export type ClaudeAccountState = {
   wrapperInstalled: boolean;
   backendName: string | null;
   createdId: string | null;
-};
-
-export type ClaudeAccountEntry = {
-  id: string;
-  title: string;
-  subtitle: string;
-  isDefault: boolean;
-  isActive: boolean;
-  needsLogin: boolean;
-  canRemove: boolean;
-  quotaRemaining: number | null;
 };
 
 const SYSTEM_ID = "system";
@@ -163,7 +153,7 @@ export function createClaudeAccountModel(deps: ClaudeAccountModelDeps) {
       return message.text;
     },
 
-    get entries(): ClaudeAccountEntry[] {
+    get entries(): AccountEntry[] {
       return (state?.accounts ?? []).filter((a) => a.id !== waitingId).map((a) => {
         const plan = a.subscriptionType ? a.subscriptionType[0].toUpperCase() + a.subscriptionType.slice(1) : "";
         return {

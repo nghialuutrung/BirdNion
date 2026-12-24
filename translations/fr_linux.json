@@ -254,6 +254,8 @@
  "acctMenu.terminalPrompt": "Utiliser aussi ce compte pour la commande claude du Terminal ? BirdNion ajoutera quelques lignes à {file}.",
  "acctMenu.backendNotice": "Claude Code utilise le backend {name}, les comptes Claude n'ont donc pas d'effet. Revenez au backend Claude officiel pour les utiliser.",
  "acctMenu.policyBlocked": "Windows bloque les scripts PowerShell, l'activation est donc impossible pour l'instant. Exécutez ceci dans PowerShell, puis réessayez : Set-ExecutionPolicy -Scope CurrentUser RemoteSigned",
+ "acctMenu.codexFooter": "S'applique tout de suite",
+ "provider.removeSystemAccountMessage": "Le fichier ~/.codex/auth.json sera déplacé vers une sauvegarde pour vous permettre de vous reconnecter.",
  "codexAccountSystemManaged": "Système · ~/.codex",
  "codexAccountAppManaged": "Géré par l’application",
  "codexAccountRemoveTitle": "Retirer {name} ?",

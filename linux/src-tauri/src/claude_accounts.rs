@@ -737,7 +737,7 @@ fn claude_command(binary: &Path, profile: Option<&Path>) -> Command {
 }
 
 /// Keeps a console program from flashing a window over the popover.
-fn hidden(command: Command) -> Command {
+pub(crate) fn hidden(command: Command) -> Command {
     #[cfg(windows)]
     let command = {
         use std::os::windows::process::CommandExt;
@@ -750,7 +750,7 @@ fn hidden(command: Command) -> Command {
 
 /// Runs a command to its end and returns what it printed, whatever its exit
 /// code. `None` when it cannot start or runs past `timeout`; it is stopped.
-fn output_within(mut command: Command, timeout: Duration) -> Option<String> {
+pub(crate) fn output_within(mut command: Command, timeout: Duration) -> Option<String> {
     let deadline = Instant::now() + timeout;
     command
         .stdin(Stdio::null())
@@ -773,7 +773,7 @@ fn output_within(mut command: Command, timeout: Duration) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn windows_powershell() -> io::Result<PathBuf> {
+pub(crate) fn windows_powershell() -> io::Result<PathBuf> {
     let system = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("No SystemRoot"))?;
     Ok(PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
 }
