@@ -1,6 +1,6 @@
 cask "birdnion" do
-  version "0.10.70"
-  sha256 "6bcbbe7267f1ee921ea342acc55e981212729d4452e2e6604d15b9c4ab5ba08f"
+  version "0.10.71"
+  sha256 "740fa76bc7952445e41df1536494055b5374ff64d430d1d527dfd32c1649235c"
 
   url "https://github.com/hapo-nghialuu/BirdNion/releases/download/v#{version.csv.first}/BirdNion-#{version.csv.first}.zip"
   name "BirdNion"
