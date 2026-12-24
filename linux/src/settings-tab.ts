@@ -135,13 +135,16 @@ type PersistedSettingsSave = {
   revision: number;
 };
 
-async function persistProvidersAndNotify(settings: Settings): Promise<PersistedSettingsSave> {
+async function persistProvidersAndNotify(
+  settings: Settings,
+  prepare: (live: Settings) => Settings = (live) => live,
+): Promise<PersistedSettingsSave> {
   let submitted: Settings | null = null;
   let persistedRevision: number | null = null;
   await saveRevisionedSettings(
     settings,
     async (snapshot) => {
-      submitted = structuredClone(snapshot);
+      submitted = structuredClone(prepare(snapshot));
       persistedRevision = await invoke<number>("save_settings", { settings: submitted });
       return persistedRevision;
     },
@@ -376,6 +379,22 @@ export function reconcileCompletedSettingsSave(
   };
 }
 
+/** Document for an enable/disable autosave: the canonical settings plus only
+ * this provider's live `enabled` flag, so other unsaved drafts (for example a
+ * half-typed API key) stay local. Null when the flag is already persisted. */
+export function providerEnabledSnapshot(
+  canonical: Settings,
+  live: Settings,
+  providerId: string,
+): Settings | null {
+  const snapshot = structuredClone(canonical);
+  const target = snapshot.providers.find((provider) => provider.id === providerId);
+  const source = live.providers.find((provider) => provider.id === providerId);
+  if (!target || !source || (target.enabled === true) === (source.enabled === true)) return null;
+  target.enabled = source.enabled === true;
+  return snapshot;
+}
+
 function settingsWithFullRoster(snapshot: Settings): Settings {
   const completed = structuredClone(snapshot);
   const byId = new Map(completed.providers.map((provider) => [provider.id, provider]));
@@ -461,9 +480,11 @@ export async function providersPane(onSaved: () => void): Promise<HTMLElement> {
     ).hasLocalChanges;
     settingsConflictPaths = settingsConflictPaths.filter((path) => !conflictMatchesCanonical(path));
   };
-  const persistCurrentSettingsAndNotify = async (): Promise<boolean> => {
+  const persistSettingsAndNotify = async (
+    prepare?: (live: Settings) => Settings,
+  ): Promise<boolean> => {
     if (settingsConflictPaths.length > 0) throw new Error(settingsConflictText());
-    const persisted = await persistProvidersAndNotify(settings);
+    const persisted = await persistProvidersAndNotify(settings, prepare);
     const liveCanonicalRevision = canonicalSettings.settingsRevision;
     if (Number.isSafeInteger(liveCanonicalRevision)
       && liveCanonicalRevision >= persisted.revision) {
@@ -482,6 +503,15 @@ export async function providersPane(onSaved: () => void): Promise<HTMLElement> {
     settingsConflictPaths = completion.conflicts;
     return formDirty || settingsConflictPaths.length > 0;
   };
+  // Each save must finish reconciling `canonicalSettings` before the next one
+  // builds its document, or quick toggles would revert each other.
+  let saveTail: Promise<unknown> = Promise.resolve();
+  const enqueueSave = <T>(save: () => Promise<T>): Promise<T> => {
+    const request = saveTail.then(save);
+    saveTail = request.catch(() => {});
+    return request;
+  };
+  const persistCurrentSettingsAndNotify = () => enqueueSave(() => persistSettingsAndNotify());
 
   let selectedId = localStorage.getItem("birdnion.selectedProvider")
     || orderedIds(settings).find((id) => byId.get(id)?.enabled === true)
@@ -590,6 +620,38 @@ export async function providersPane(onSaved: () => void): Promise<HTMLElement> {
   window.addEventListener("birdnion-sidebar-search", onSharedSearch);
 
   const statusById = () => new Map(statuses.map((s) => [s.id, s]));
+
+  let enabledSaveError: string | null = null;
+  const autosaveProviderEnabled = async (providerId: string) => {
+    enabledSaveError = null;
+    try {
+      await enqueueSave(async () => {
+        const snapshot = providerEnabledSnapshot(canonicalSettings, settings, providerId);
+        if (snapshot) await persistSettingsAndNotify(() => snapshot);
+      });
+    } catch (err) {
+      // Never leave the switch showing a state that is not on disk.
+      const cfg = byId.get(providerId);
+      if (cfg) {
+        const saved = canonicalSettings.providers.find((provider) => provider.id === providerId);
+        if (saved && "enabled" in saved) cfg.enabled = saved.enabled;
+        else delete cfg.enabled;
+      }
+      refreshLocalDraftState();
+      enabledSaveError = `${sidebarName(providerId)}: ${vi
+        ? "Không lưu được trạng thái bật/tắt"
+        : "Could not save the on/off state"} — ${err instanceof Error ? err.message : String(err)}`;
+      renderSidebar();
+      renderDetail();
+      return;
+    }
+    providerSettingsGenerations.invalidate(providerId);
+    clearProviderStatus(providerId);
+    onSaved();
+    await refreshStatuses();
+    renderSidebar();
+    renderDetail();
+  };
 
   const refreshInvalidatedOnboardingEvidence = (providerId: string) => {
     if (selectedId !== providerId) return;
@@ -766,6 +828,7 @@ export async function providersPane(onSaved: () => void): Promise<HTMLElement> {
         if (!check.checked) invalidateOnboardingTest(id);
         renderSidebar();
         renderDetail();
+        void autosaveProviderEnabled(id);
       });
 
       // macOS sidebarLogoTint: enabled → dark/black mono; disabled → gray mono.
@@ -805,6 +868,7 @@ export async function providersPane(onSaved: () => void): Promise<HTMLElement> {
       row.addEventListener("click", () => {
         if (id !== selectedId) invalidateOnboardingTest(selectedId);
         selectedId = id;
+        enabledSaveError = null;
         localStorage.setItem("birdnion.selectedProvider", id);
         renderSidebar();
         renderDetail();
@@ -1099,12 +1163,18 @@ export async function providersPane(onSaved: () => void): Promise<HTMLElement> {
       if (!enable.checked) invalidateOnboardingTest(selectedId);
       renderSidebar();
       renderDetail();
+      void autosaveProviderEnabled(cfg.id);
     });
 
     actions.append(testBtn, reloadBtn, enable);
     headRow.append(actions);
     head.append(headRow);
     head.append(testResult);
+    if (enabledSaveError) {
+      const saveError = el("div", "pp-selftest-result fail", enabledSaveError);
+      saveError.setAttribute("role", "alert");
+      head.append(saveError);
+    }
     scroll.append(head);
 
     const onboarding = onboardingCard();

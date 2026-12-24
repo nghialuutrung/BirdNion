@@ -28,6 +28,7 @@ const {
   createProviderSettingsGenerationGate,
   installListenersBeforeLifecycleArm,
   NAME_BY_ID,
+  providerEnabledSnapshot,
   reconcileCanonicalSettingsSnapshot,
   reconcileCompletedSettingsSave,
 } = await import("../src/settings-tab.ts");
@@ -322,4 +323,38 @@ test("canonical provider config comparison covers source, cookie, credential, an
     changedProviderSettingsStatusIds(previous, next).sort(),
     ["codex", "openrouter"],
   );
+});
+
+test("enable autosave persists only the toggled flag and keeps an unsaved API key local", () => {
+  const canonical = settings(4, "saved-key");
+  canonical.providers[1].enabled = null;
+  const live = structuredClone(canonical);
+  live.providers[0].apiKey = "typed-but-unsaved";
+  live.providers[1].enabled = true;
+
+  const submitted = providerEnabledSnapshot(canonical, live, "codex");
+  assert.equal(submitted.settingsRevision, 4);
+  assert.equal(submitted.providers[0].apiKey, "saved-key");
+  assert.equal(submitted.providers[1].enabled, true);
+  assert.equal(canonical.providers[1].enabled, null, "canonical input is not mutated");
+
+  const completion = reconcileCompletedSettingsSave(submitted, live, 5);
+  assert.equal(completion.settings.providers[0].apiKey, "typed-but-unsaved");
+  assert.equal(completion.hasLocalChanges, true);
+  assert.deepEqual(completion.conflicts, []);
+});
+
+test("consecutive enable autosaves keep the earlier toggle and skip persisted flags", () => {
+  const canonical = settings(4, "saved-key");
+  const live = structuredClone(canonical);
+  live.providers[0].enabled = false;
+  live.providers[1].enabled = false;
+
+  const first = providerEnabledSnapshot(canonical, live, "openrouter");
+  assert.deepEqual(first.providers.map((provider) => provider.enabled), [false, true]);
+  const saved = reconcileCompletedSettingsSave(first, live, 5).canonical;
+  const second = providerEnabledSnapshot(saved, live, "codex");
+  assert.deepEqual(second.providers.map((provider) => provider.enabled), [false, false]);
+  assert.equal(providerEnabledSnapshot(saved, live, "openrouter"), null);
+  assert.equal(providerEnabledSnapshot(saved, live, "missing"), null);
 });
