@@ -13,6 +13,7 @@ import {
   type ProviderStatus,
   type QuotaWindow,
 } from "./provider-tab";
+import { windowLabelText } from "./window-label";
 import type { UsageReport } from "./usage";
 import { tokensShort } from "./usage";
 import {
@@ -330,7 +331,7 @@ export function detailInfoGrid(id: string, enabled: boolean, st: ProviderStatus 
 function usageWindowBlock(providerId: string, w: QuotaWindow): HTMLElement {
   const block = el("div", "pp-usage-block");
   const top = el("div", "pp-usage-top");
-  top.append(el("span", "pp-usage-label", w.label.toUpperCase()));
+  top.append(el("span", "pp-usage-label", windowLabelText(w.label).toUpperCase()));
   const pct = el("span", "pp-usage-pct", `${w.remainingPct}%`);
   if (w.remainingPct <= 20) pct.classList.add("critical");
   else if (w.remainingPct <= 50) pct.classList.add("warning");

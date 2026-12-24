@@ -33,7 +33,9 @@ import {
   type QuotaWindow,
   StaleQuotaWarning,
   type ProviderRemediationTarget,
+  updatedCaption,
 } from "./provider-tab";
+import { windowLabelText } from "./window-label";
 import { freemodelAccountsPopoverCard } from "./freemodel-accounts-popover";
 import { elevenlabsKeysPopoverCard } from "./elevenlabs-keys-popover";
 import { codexAccountsPopoverCard } from "./codex-accounts-popover";
@@ -1148,7 +1150,7 @@ function popoverFooter(): HTMLElement {
     } else if (footerShowingSources && sources.length > 0) {
       slot.append(footerSourceRow(sources));
     } else if (caption) {
-      slot.append(el("span", "footer-updated", t("lastUpdated", { time: caption })));
+      slot.append(el("span", "footer-updated", updatedCaption(caption)));
     }
   };
   paintSlot();
@@ -1655,7 +1657,9 @@ function checkQuotaWarnings(statuses: ProviderStatus[]) {
             notified = true;
             void invoke("notify", {
               title: `BirdNion — ${s.displayName}`,
-              body: `${w.label}: còn ${w.remainingPct}% quota.`,
+              body: currentLang() === "vi"
+                ? `${w.label}: còn ${w.remainingPct}% quota.`
+                : `${windowLabelText(w.label)}: ${w.remainingPct}% quota left.`,
             }).catch(() => {});
           }
         } else if (w.remainingPct > pct + 5) {
@@ -2152,7 +2156,7 @@ async function updateTrayTooltip(
     const frames = await Promise.all(visible.map(async row => ({
       providerId: row?.status.id ?? "",
       percentText: "",
-      tooltipPart: quotaTooltip(rows, now, currentLang() === "vi"),
+      tooltipPart: quotaTooltip(rows, now, currentLang() === "vi", windowLabelText),
       iconPng: enabled ? await drawQuotaIcon(size, row) : null,
     })));
     if (projectionSeq !== trayProjectionSeq) return;

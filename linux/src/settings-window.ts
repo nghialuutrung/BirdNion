@@ -34,6 +34,7 @@ import { insightsPane } from "./insights-pane";
 import { actionCenterPane, latestIssueCount, ACTION_CENTER_UPDATED_EVENT } from "./action-center";
 import { agentsPane } from "./settings-agents";
 import { popoverShortcutFromKey } from "./shortcut-keys";
+import { windowLabelText } from "./window-label";
 import { SETTINGS_SNAPSHOT_CHANGED_EVENT } from "./settings-persistence";
 import { currencies, currencyPreference, CURRENCY_KEY, CURRENCY_EVENT, refreshCurrencyRates } from "./currency";
 
@@ -126,9 +127,9 @@ function windowsTrayMetricControl(vi: boolean): HTMLElement {
     provider.value = metric.provider ?? "";
     const windows = snapshot.statuses.find(s => s.id === metric.provider)?.windows ?? [];
     windowSelect.replaceChildren(option(vi ? "Kỳ thấp nhất" : "Lowest window", ""),
-      ...[...new Set(windows.map(w => w.label))].map(label => option(label, label)));
+      ...[...new Set(windows.map(w => w.label))].map(label => option(windowLabelText(label), label)));
     if (metric.window && !windows.some(w => w.label === metric.window)) {
-      windowSelect.add(option(metric.window, metric.window));
+      windowSelect.add(option(windowLabelText(metric.window), metric.window));
     }
     windowSelect.value = metric.window ?? "";
   };
@@ -332,7 +333,7 @@ async function hooksPane(): Promise<HTMLElement> {
     ["provider_recovered", vi ? "Nhà cung cấp phục hồi" : "Provider recovered"],
   ];
   const rules = el("div", "");
-  const actions = el("div", "ccp-seg");
+  const actions = el("div", "hooks-actions");
   const button = (label: string, act: () => void) => {
     const control = document.createElement("button");
     control.type = "button";

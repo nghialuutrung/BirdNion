@@ -3,6 +3,7 @@ import { getCurrentWindow, monitorFromPoint, PhysicalPosition } from "@tauri-app
 import { currentLang } from "./i18n";
 import { countdown, quotaRows, QUOTA_REQUEST, QUOTA_SNAPSHOT, type QuotaSnapshot } from "./live-quota";
 import { initTheme } from "./theme";
+import { windowLabelText } from "./window-label";
 import "./styles.css";
 
 initTheme();
@@ -60,7 +61,7 @@ function paint(now = Date.now() / 1000) {
     const title = document.createElement("div");
     title.className = "burn-tile-title";
     const name = document.createElement("strong");
-    name.textContent = `${provider.displayName} · ${win.label}`;
+    name.textContent = `${provider.displayName} · ${windowLabelText(win.label)}`;
     const remaining = document.createElement("span");
     remaining.textContent = `${win.remainingPct}% ${vi ? "còn" : "left"}`;
     title.append(name, remaining);

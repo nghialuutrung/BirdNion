@@ -34,7 +34,9 @@ export function countdown(reset: number | undefined, now: number): string {
   return `${Math.floor(left / 3600)}:${pad(Math.floor(left / 60) % 60)}:${pad(left % 60)}`;
 }
 
-export function quotaTooltip(rows: QuotaRow[], now: number, vi: boolean): string {
+export function quotaTooltip(
+  rows: QuotaRow[], now: number, vi: boolean, labelText: (label: string) => string = label => label,
+): string {
   const seen = new Set<string>();
   const lines: string[] = [];
   for (const { status, window, stale } of [...rows].sort((a, b) => a.window.remainingPct - b.window.remainingPct)) {
@@ -42,7 +44,7 @@ export function quotaTooltip(rows: QuotaRow[], now: number, vi: boolean): string
     seen.add(status.id);
     const age = Math.max(0, Math.floor((now - status.lastUpdated) / 60));
     const name = status.displayName.replace(/\s+/g, " ").slice(0, 18);
-    const label = window.label.replace(/\s+/g, " ").slice(0, 12);
+    const label = labelText(window.label).replace(/\s+/g, " ").slice(0, 12);
     const line = `${name} ${window.remainingPct}% ${label} · ${countdown(window.resetsAt, now)} · ${age}m${stale ? (vi ? " · Cũ" : " · Stale") : ""}`;
     // Tray-icon registers without NIM_SETVERSION; legacy Explorer tooltips
     // can display only 63 UTF-16 units even with the 128-slot API buffer.

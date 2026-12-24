@@ -136,6 +136,9 @@
 
 * { box-sizing: border-box; }
 
+/* Form controls do not inherit the page font by default (Arial on Windows). */
+button, input, select, textarea { font-family: inherit; }
+
 html {
   margin: 0;
   /* Main popover: height is owned by Tauri setSize — no page scrollbar. */
@@ -228,18 +231,6 @@ body {
 [data-platform="windows"] :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-
-[data-windows-material] body,
-[data-windows-material] body.settings-body-root,
-[data-windows-material] .settings-root-container,
-[data-windows-material] .settings-window,
-[data-windows-material] .sw-content {
-  background: transparent;
-}
-
-[data-windows-material] {
-  background: color-mix(in srgb, var(--background) 78%, transparent);
 }
 
 @media (forced-colors: active) {
@@ -3019,9 +3010,15 @@ body.settings-body-root {
   background: transparent;
 }
 
+/* Pinned to the bottom of the scrolling detail so Save is always reachable. */
 .pp-save-row {
   display: flex;
   justify-content: flex-end;
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  background: var(--bg);
+  border-top: 1px solid var(--hairline);
 }
 
 .pp-save-row .save-button { margin: 0; }
@@ -3205,8 +3202,10 @@ body.settings-body-root {
   display: flex;
   align-items: center;
   justify-content: flex-start;
+  flex-wrap: wrap;
   gap: 12px;
   width: 100%;
+  padding: 12px 0;
 }
 .insights-segments,
 .insights-periods {
@@ -3219,10 +3218,10 @@ body.settings-body-root {
   overflow: hidden;
 }
 .insights-segments {
-  width: 200px;
-  flex: 0 0 200px;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  flex: 0 0 auto;
+  grid-template-columns: repeat(3, auto);
 }
+.insights-segment { white-space: nowrap; }
 .insights-periods {
   width: 220px;
   flex: 0 0 220px;
@@ -4372,6 +4371,11 @@ body.settings-body-root {
 .provider-header-card { padding: 16px 0; }
 .provider-body-card { padding: 16px 0; gap: 12px; }
 .provider-divider { background: var(--ink-rule); }
+/* The summary draws its own ink rule and the next section its own hairline;
+ * keep one line at each edge instead of two. */
+.provider-body-card:has(> .quota-summary:first-child) { border-top: none; padding-top: 0; }
+.provider-body-card > .quota-summary:first-child { margin-top: 0; }
+.provider-body-card > .window-row:last-child { border-bottom: none; padding-bottom: 0; }
 
 /* Accounts / keys collapsible cards keep their own head/list padding —
  * the generic 16px card pad stacked on `.fm-pop-head` and left a tall
@@ -4793,6 +4797,7 @@ body.settings-body-root {
   min-height: 0;
   gap: 20px;
 }
+.sw-pane-header + .sw-group > .sw-card:first-child .sw-row:first-child { border-top: none; }
 .sw-row-divider { display: none; }
 .sw-row-title { font-size: 14px; font-weight: 500; }
 .sw-row-sub { font-size: 12px; margin-top: 3px; }
@@ -4873,7 +4878,7 @@ body.settings-body-root {
 }
 
 /* providers / AI-coding master-detail */
-.pp-root { padding: 0; gap: 0; }
+.pp-root { padding: 0; gap: 0; min-height: 0; }
 .pp-sidebar {
   background: transparent;
   border: none;
@@ -4906,7 +4911,7 @@ body.settings-body-root {
 .ccp-hint { font-family: var(--font-sans); font-size: 11px; padding: 11px 14px 8px; }
 .ccp-custom-head { padding: 14px 14px 8px; border-top: 1px solid var(--hairline); }
 
-.pp-detail-scroll { padding: 22px 26px 30px; gap: 0; }
+.pp-detail-scroll { padding: 22px 26px 30px; gap: 0; scroll-padding-bottom: 60px; }
 .pp-head-card { border-bottom: 1px solid var(--ink-rule); }
 .pp-head-row { padding: 0 0 16px; gap: 14px; }
 .pp-detail-logo { width: 38px; height: 38px; }
@@ -4933,7 +4938,9 @@ body.settings-body-root {
 .pp-link-row + .pp-link-row { border-top: 1px solid var(--hairline); }
 .pp-empty { background: transparent; border: 1px dashed var(--border); border-radius: 0; }
 .pp-svc-dot { border-radius: 0; width: 6px; height: 6px; }
-.pp-save-row { padding-top: 18px; }
+.pp-save-row { padding: 12px 0; }
+/* Sticky stops at the container's padding edge; without this, rows show below Save. */
+.pp-detail-scroll:has(> .pp-save-row) { padding-bottom: 0; }
 .pp-account-badge { border-radius: 0; background: none; padding: 0; font-family: var(--font-mono); }
 
 /* Claude Code pane */
@@ -5402,7 +5409,7 @@ body.settings-body-root {
 
 /* ---------------------------------------------------- Settings → Agent
    Bảng agent + sheet Action Center (macOS parity 2026-08-24). */
-.sw-pane-header { display: flex; align-items: flex-start; gap: 12px; }
+.sw-pane-header:has(> .sw-pane-header-text) { flex-direction: row; align-items: flex-start; gap: 12px; }
 .sw-pane-header-text { flex: 1; min-width: 0; }
 
 .sw-action-center-icon {
@@ -5429,6 +5436,8 @@ body.settings-body-root {
 }
 
 .sw-action-center-count { font-size: 10px; }
+
+.hooks-actions { display: flex; gap: 8px; padding-top: 14px; }
 
 .sw-sheet-backdrop {
   position: fixed;

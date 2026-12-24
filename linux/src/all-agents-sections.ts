@@ -16,6 +16,7 @@ import { logoMark, logoUrl } from "./logos";
 import { showModelsPanel, showAgentPanel, bindHoverPanel } from "./side-panel";
 import { buildAgentPanelPayload } from "./agent-panel-payload";
 import type { ProviderStatus } from "./provider-tab";
+import { windowLabelText } from "./window-label";
 
 /** Nguồn có log chi phí thật (khớp `UsageSourceId`) — agent khác như cursor
  * hoặc gemini chỉ có quota/config, không có tab Activity. */
@@ -130,7 +131,7 @@ function quotaRow(data: QuotaRowData, daily: CombinedDay[]): HTMLElement {
   const row = el("div", "agents-row");
   row.append(logoMark(status.id, "agents-row-logo"));
   row.append(el("span", "agents-row-name", displayName));
-  row.append(el("span", "agents-row-window", window.label.toUpperCase()));
+  row.append(el("span", "agents-row-window", windowLabelText(window.label).toUpperCase()));
 
   const track = el("span", "agents-quota-track");
   const fill = el("span", "agents-quota-fill");

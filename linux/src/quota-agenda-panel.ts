@@ -2,6 +2,7 @@ import { t } from "./i18n";
 import { logoMark } from "./logos";
 import { settingsIcon } from "./settings-icons";
 import type { QuotaAgendaRow } from "./quota-agenda";
+import { windowLabelText } from "./window-label";
 
 export const QUOTA_AGENDA_PROVIDER_SELECTED_EVENT =
   "birdnion-quota-agenda-provider-selected";
@@ -87,7 +88,7 @@ function accessibilityLabel(row: QuotaAgendaRow, now: number): string {
   return [
     row.agentName,
     row.providerName,
-    row.windowLabel,
+    windowLabelText(row.windowLabel),
     amount,
     resetState(row, now),
     row.sourceLabel ?? t("quotaAgenda.sourceUnknown"),
@@ -118,7 +119,7 @@ function agendaRow(
 
   const reset = el("span", "quota-agenda-reset-line");
   reset.append(
-    el("span", "quota-agenda-window", row.windowLabel.toUpperCase()),
+    el("span", "quota-agenda-window", windowLabelText(row.windowLabel).toUpperCase()),
     el("span", `quota-agenda-reset is-${row.state}`, resetState(row, now)),
   );
   const meta = el("span", "quota-agenda-meta");
