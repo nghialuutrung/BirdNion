@@ -1,15 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { currentLang } from "./i18n";
+import { claudeAccountName, type ClaudeAccountState } from "./claude-account-model";
 
 export const CLAUDE_ACCOUNT_CHANGED_EVENT = "birdnion-claude-account-changed";
-
-type AccountState = {
-  accounts: { id: string; label: string }[];
-  activeId: string;
-  allowResume: boolean;
-  wrapperCommand: string | null;
-};
 
 function element(tag: string, className: string, text = ""): HTMLElement {
   const node = document.createElement(tag);
@@ -18,16 +12,18 @@ function element(tag: string, className: string, text = ""): HTMLElement {
   return node;
 }
 
-export function claudeAccountsCard(settings: boolean, onResize = () => {}): HTMLElement {
+/** Settings → Providers → Claude. The popover has its own account menu
+ * (`claude-account-menu.ts`). */
+export function claudeAccountsCard(): HTMLElement {
   const vi = currentLang() === "vi";
   const local = (english: string, vietnamese: string) => vi ? vietnamese : english;
-  const card = element("section", settings ? "sw-card" : "card");
+  const card = element("section", "sw-card");
   card.append(element("div", "pp-account-row", local("Claude accounts", "Tài khoản Claude")));
   const rows = element("div", "pp-accounts");
   const message = element("div", "pp-accounts-status");
   message.setAttribute("role", "status");
   card.append(rows, message);
-  let state: AccountState | undefined;
+  let state: ClaudeAccountState | undefined;
   let busy = false;
 
   const run = async (action: string, value = "") => {
@@ -37,7 +33,7 @@ export function claudeAccountsCard(settings: boolean, onResize = () => {}): HTML
     paint();
     try {
       const previous = state?.activeId;
-      state = await invoke<AccountState>("claude_account_action", { action, value });
+      state = await invoke<ClaudeAccountState>("claude_account_action", { action, value });
       if (action !== "list" && previous !== state.activeId) {
         await emit(CLAUDE_ACCOUNT_CHANGED_EVENT);
       }
@@ -46,7 +42,6 @@ export function claudeAccountsCard(settings: boolean, onResize = () => {}): HTML
     } finally {
       busy = false;
       paint();
-      onResize();
     }
   };
 
@@ -65,7 +60,7 @@ export function claudeAccountsCard(settings: boolean, onResize = () => {}): HTML
     if (!state) return;
     for (const account of state.accounts) {
       const row = element("div", "pp-account-row");
-      const label = account.id === "system" ? local("Default Claude login", "Đăng nhập Claude mặc định") : account.label;
+      const label = account.id === "system" ? local("Default Claude login", "Đăng nhập Claude mặc định") : account.label || claudeAccountName(account);
       const name = element("span", "pp-account-name", label);
       name.title = label;
       const actions = element("div", "pp-account-actions");
@@ -74,7 +69,7 @@ export function claudeAccountsCard(settings: boolean, onResize = () => {}): HTML
       } else {
         actions.append(button(local("Switch", "Chuyển"), () => { void run("switch", account.id); }));
       }
-      if (settings && account.id !== "system") {
+      if (account.id !== "system") {
         actions.append(button(local("Archive", "Lưu trữ"), () => {
           if (window.confirm(local(
             "Run claude auth logout with this account selected before archiving. Its session history stays available. Archive now?",
@@ -85,7 +80,6 @@ export function claudeAccountsCard(settings: boolean, onResize = () => {}): HTML
       row.append(name, actions);
       rows.append(row);
     }
-    if (!settings) return;
     const footer = element("div", "pp-account-footer");
     const name = document.createElement("input");
     name.className = "settings-input";
@@ -136,7 +130,7 @@ export function claudeAccountsCard(settings: boolean, onResize = () => {}): HTML
     rows.append(footer);
   }
 
-  if (settings) void listen(CLAUDE_ACCOUNT_CHANGED_EVENT, () => {
+  void listen(CLAUDE_ACCOUNT_CHANGED_EVENT, () => {
     if (card.isConnected) void run("list");
   }).then((unlisten) => {
     const observer = new MutationObserver(() => {

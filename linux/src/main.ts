@@ -39,7 +39,8 @@ import { windowLabelText } from "./window-label";
 import { freemodelAccountsPopoverCard } from "./freemodel-accounts-popover";
 import { elevenlabsKeysPopoverCard } from "./elevenlabs-keys-popover";
 import { codexAccountsPopoverCard } from "./codex-accounts-popover";
-import { CLAUDE_ACCOUNT_CHANGED_EVENT, claudeAccountsCard } from "./claude-accounts";
+import { CLAUDE_ACCOUNT_CHANGED_EVENT } from "./claude-accounts";
+import { claudeAccountStrip } from "./claude-account-menu";
 import { CODEX_ACCOUNT_CHANGED_EVENT } from "./settings-codex-accounts";
 import {
   ANTIGRAVITY_ACCOUNT_CHANGED_EVENT,
@@ -1539,12 +1540,17 @@ function render() {
   } else {
     const status = state.statuses.find((s) => s.id === state.tab);
     if (status) {
-      body.append(providerCard(
+      const stack = providerCard(
         status,
         () => { void refetchProvider(status.id); },
         (target) => openSettings("providers", status.id, target),
         staleWarningFor(status.id),
-      ));
+      );
+      // Account switcher right under the header (macOS ClaudeAccountStrip).
+      if (status.id === "claude") {
+        stack.querySelector(".provider-header-card")?.after(claudeAccountStrip(scheduleFitWindow));
+      }
+      body.append(stack);
       void claudeCodeQuickApplyCard(status, () => openSettings("claudeCode"))
         .then((card) => {
           // Insert after the full provider stack (header + body cards).
@@ -1612,7 +1618,6 @@ function render() {
         getProviderBudgetUsd(sourceId));
       if (providerBudget) body.append(providerBudget);
     }
-    if (state.tab === "claude") body.append(claudeAccountsCard(false, scheduleFitWindow));
 
     // Codex: account switcher BELOW the cost chart (macOS CodexAccountsPopoverSection).
     if (state.tab === "codex") {

@@ -897,7 +897,7 @@ export function setupSection(cfg: ProviderCfg): HTMLElement {
   group.append(card);
   wrap.append(group);
 
-  if (id === "claude") wrap.append(claudeAccountsCard(true));
+  if (id === "claude") wrap.append(claudeAccountsCard());
 
   // MENU BAR card — tray visibility alone (mockup P4).
   const menuGroup = el("div", "sw-group");

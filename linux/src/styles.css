@@ -6360,3 +6360,179 @@ html[data-popover-shadow="css"].popover-capped #app.container {
 }
 
 .aag-error-text { color: var(--critical); flex: 1; }
+
+/* --- Claude account strip + menu (macOS AccountSwitchStrip / AccountMenu*) --- */
+.acct-switch { position: relative; border-bottom: 1px solid var(--hairline); }
+.acct-switch + .provider-body-card { border-top: none; }
+.acct-switch:has(+ .provider-body-card > .quota-summary:first-child) { border-bottom: none; }
+.provider-header-card:has(+ .acct-switch) { padding-bottom: 8px; }
+.acct-switch button {
+  margin: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  box-shadow: none;
+  cursor: pointer;
+}
+.acct-switch button:disabled { cursor: default; }
+.acct-switch .acct-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 0;
+  text-align: left;
+}
+.acct-eyebrow {
+  flex: 1 0 auto;
+  font: 500 10px/1.3 var(--font-mono);
+  letter-spacing: 0.6px;
+  color: var(--muted);
+}
+.acct-strip-person { flex: none; width: 16px; height: 16px; color: var(--text3); }
+.acct-strip-chevron { flex: none; width: 12px; height: 12px; color: var(--text3); }
+.acct-value { font: 500 11px/1.3 var(--font-mono); color: var(--text); }
+.acct-strip.open .acct-value,
+.acct-strip.open .acct-strip-person { color: var(--accent); }
+.acct-middle { display: flex; min-width: 0; white-space: pre; }
+.acct-middle-head { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+.acct-menu {
+  position: absolute;
+  z-index: 40;
+  top: 100%;
+  right: 0;
+  width: 100%;
+  min-width: 240px;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.22), 0 2px 6px rgb(0 0 0 / 0.12);
+  text-align: left;
+}
+.acct-row,
+.acct-note,
+.acct-footer,
+.acct-switch .acct-add {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+}
+.acct-switch .acct-menu > * + * { border-top: 1px solid var(--hairline); }
+.acct-row.switchable { cursor: pointer; }
+.acct-row.switchable:hover { background: var(--hover-surface); }
+
+.acct-plate {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  box-sizing: border-box;
+  border-radius: 4px;
+}
+.acct-icon { width: 15px; height: 15px; }
+.acct-plate.critical { color: var(--critical); }
+.acct-plate.in-use { color: var(--success); }
+.acct-row .acct-plate.in-use .acct-icon { width: 18px; height: 18px; }
+.acct-plate.dashed { border: 1px dashed currentColor; }
+.acct-monogram {
+  border: 1px solid var(--border);
+  background: var(--group);
+  color: var(--text2);
+  font: 600 11px/1 var(--font-mono);
+}
+.acct-monogram.active { border-color: transparent; background: var(--accent); color: #fff; }
+
+.acct-names { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.acct-title { font: 400 12px/1.3 var(--font-sans); color: var(--text); }
+.acct-title.active { font-weight: 600; }
+.acct-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 400 10px/1.3 var(--font-mono);
+  color: var(--muted);
+}
+.acct-meta.warning { color: var(--warning); }
+.acct-hint { font: 400 11px/1.4 var(--font-sans); color: var(--text2); }
+.acct-text { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; font: 400 11px/1.4 var(--font-sans); color: var(--text); }
+
+.acct-gauge { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 6px; min-width: 68px; color: var(--success); }
+.acct-gauge.warning { color: var(--warning); }
+.acct-gauge.critical { color: var(--critical); }
+.acct-gauge-track { width: 28px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--track); }
+.acct-gauge-fill { display: block; height: 100%; border-radius: 2px; background: currentColor; }
+.acct-gauge-value { min-width: 34px; text-align: right; font: 600 11px/1 var(--font-mono); }
+
+.acct-switch .acct-icon-btn {
+  --tint: var(--accent);
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tint) 10%, transparent);
+  color: var(--tint);
+}
+.acct-switch .acct-icon-btn.critical { --tint: var(--critical); }
+.acct-switch .acct-icon-btn.secondary { --tint: var(--text2); }
+.acct-switch .acct-icon-btn:hover { background: color-mix(in srgb, var(--tint) 18%, transparent); }
+.acct-switch .acct-icon-btn.filled { background: var(--tint); color: var(--bg); }
+.acct-switch .acct-icon-btn:disabled { --tint: var(--disabled); }
+.acct-switch .acct-trash { opacity: 0; }
+.acct-row:hover .acct-trash,
+.acct-switch .acct-trash:focus-visible { opacity: 1; }
+
+.acct-spinner {
+  width: 14px;
+  height: 14px;
+  box-sizing: border-box;
+  border: 2px solid var(--track);
+  border-top-color: var(--text2);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+.acct-note { align-items: flex-start; padding: 9px 10px; background: var(--group); color: var(--text2); }
+.acct-note.warning { background: var(--warning-surface); color: var(--warning); }
+.acct-note .acct-plate { height: 16px; }
+.acct-note-body { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; font: 400 11px/1.45 var(--font-sans); }
+.acct-note-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.acct-switch .acct-text-btn {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text2);
+  font: 600 11px/1 var(--font-sans);
+}
+.acct-switch .acct-text-btn.primary { border-color: transparent; background: var(--accent); color: var(--bg); }
+.acct-error { padding: 8px 10px; overflow-wrap: anywhere; user-select: text; font: 400 11px/1.45 var(--font-sans); color: var(--critical); }
+
+.acct-switch .acct-add { font: 400 12px/1.3 var(--font-sans); color: var(--accent); text-align: left; }
+.acct-switch .acct-add:hover:not(:disabled) { background: var(--hover-surface); }
+.acct-switch .acct-add:disabled { color: var(--disabled); }
+.acct-footer { min-height: 36px; padding-block: 6px; }
+.acct-footer .acct-plate { color: var(--text3); }
+.acct-footer .acct-plate.in-use { color: var(--success); }
+.acct-footer-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 400 10px/1.3 var(--font-mono);
+  color: var(--text3);
+}

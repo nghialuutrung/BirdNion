@@ -242,7 +242,17 @@ fn resolved_source(cfg: &config::Provider) -> &str {
 /// Core phase: source-selected quota fetch without the enrichment probes —
 /// `provider_statuses` ships this first (task-08 split).
 pub async fn fetch_core(cfg: &config::Provider) -> ProviderStatus {
-    fetch_inner(cfg, false).await
+    let account = crate::claude_accounts::active_id();
+    let status = fetch_inner(cfg, false).await;
+    // Admin API spend has no remaining quota to remember per account.
+    if status.error.is_none() && resolved_source(cfg) != "api" {
+        let lowest = status.windows.iter().map(|window| window.remaining_pct).min();
+        if let (Some(account), Some(lowest)) = (account, lowest) {
+            let email = status.claude_web.as_ref().and_then(|web| web.email.as_deref());
+            let _ = crate::claude_accounts::save_quota(&account, lowest, status.last_updated, email);
+        }
+    }
+    status
 }
 
 /// Extras phase: enrichment-only status (CLI version + statuspage probe) —

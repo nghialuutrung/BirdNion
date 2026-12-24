@@ -1365,11 +1365,20 @@ struct CodexAccountsState {
 }
 
 #[tauri::command]
-async fn claude_account_action(action: String, value: String) -> Result<claude_accounts::State, String> {
-    tauri::async_runtime::spawn_blocking(move || claude_accounts::action(&action, &value))
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| err.to_string())
+async fn claude_account_action(
+    app: tauri::AppHandle,
+    action: String,
+    value: String,
+) -> Result<claude_accounts::State, String> {
+    use tauri::Manager;
+    // PowerShell keeps its profiles in Documents, which OneDrive may move.
+    let documents = app.path().document_dir().ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        claude_accounts::action(&action, &value, documents.as_deref())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
