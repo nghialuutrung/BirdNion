@@ -183,6 +183,26 @@ enum CostHistoryStore {
         return doc
     }
 
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cached: (modified: Date, size: Int, url: URL, document: Document)?
+
+    /// `read` for views that re-render often: decodes again only when the
+    /// file's modification date or size changed (writes replace it atomically).
+    static func readCached(url: URL = historyURL()) -> Document {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        guard let modified = attributes?[.modificationDate] as? Date,
+              let size = (attributes?[.size] as? NSNumber)?.intValue
+        else { return read(url: url) }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached, cached.url == url, cached.modified == modified, cached.size == size {
+            return cached.document
+        }
+        let document = read(url: url)
+        cached = (modified, size, url, document)
+        return document
+    }
+
     /// Mutation reads are strict: only a genuinely missing file starts a new
     /// document. An unreadable or malformed existing file must never be
     /// replaced with an empty document because that would erase other sources.
