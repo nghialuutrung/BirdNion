@@ -257,7 +257,8 @@ struct CombinedUsageReport: Equatable, Sendable {
         extraInclude: Set<CostHistoryStore.Source> = [],
         calendar: Calendar = .current,
         now: Date = Date(),
-        windowDays: Int = 120
+        windowDays: Int = 120,
+        olderHistory: CostHistoryStore.Document? = nil
     ) -> CombinedUsageReport {
         let startOfToday = calendar.startOfDay(for: now)
         let includedClaude = includeClaude ? claude : nil
@@ -269,25 +270,25 @@ struct CombinedUsageReport: Equatable, Sendable {
         let includedDevin = includeDevin ? devin : nil
         let includedExtras = extraReports.filter { extraInclude.contains($0.key) }
 
-        let claudeDays = dayTotals(from: includedClaude?.daily.map {
+        var claudeDays = dayTotals(from: includedClaude?.daily.map {
             ($0.date, $0.usd, $0.tokens, $0.models.map { ($0.name, $0.usd, $0.tokens) })
         } ?? [], calendar: calendar)
-        let codexDays = dayTotals(from: includedCodex?.daily.map {
+        var codexDays = dayTotals(from: includedCodex?.daily.map {
             ($0.date, $0.usd, $0.tokens, $0.models.map { ($0.name, $0.usd, $0.tokens) })
         } ?? [], calendar: calendar)
-        let grokDays = dayTotals(from: includedGrok?.daily.map {
+        var grokDays = dayTotals(from: includedGrok?.daily.map {
             ($0.date, $0.usd, $0.tokens, $0.models.map { ($0.name, $0.usd, $0.tokens) })
         } ?? [], calendar: calendar)
-        let kiroDays = dayTotals(from: includedKiro?.daily.map {
+        var kiroDays = dayTotals(from: includedKiro?.daily.map {
             ($0.date, $0.usd, $0.tokens, $0.models.map { ($0.name, $0.usd, $0.tokens) })
         } ?? [], calendar: calendar)
-        let ompDays = dayTotals(from: includedOMP?.daily.map {
+        var ompDays = dayTotals(from: includedOMP?.daily.map {
             ($0.date, $0.usd, $0.tokens, $0.models.map { ($0.name, $0.usd, $0.tokens) })
         } ?? [], calendar: calendar)
-        let piDays = dayTotals(from: includedPi?.daily.map {
+        var piDays = dayTotals(from: includedPi?.daily.map {
             ($0.date, $0.usd, $0.tokens, $0.models.map { ($0.name, $0.usd, $0.tokens) })
         } ?? [], calendar: calendar)
-        let devinDays = dayTotals(from: includedDevin?.daily.map {
+        var devinDays = dayTotals(from: includedDevin?.daily.map {
             ($0.date, $0.usd, $0.tokens, $0.models.map { ($0.name, $0.usd, $0.tokens) })
         } ?? [], calendar: calendar)
         var extraDays: [CostHistoryStore.Source: DayIndex] = [:]
@@ -295,6 +296,37 @@ struct CombinedUsageReport: Equatable, Sendable {
             extraDays[source] = dayTotals(from: report.daily.map {
                 ($0.date, $0.usd, $0.tokens, $0.models.map { ($0.name, $0.usd, $0.tokens) })
             }, calendar: calendar)
+        }
+
+        // Source reports only carry the trailing `windowDays`; "All" passes the
+        // persisted history so days before that window are filled from disk.
+        // Days inside the window always come from the reports.
+        var windowDays = windowDays
+        if let olderHistory,
+           let windowStart = calendar.date(byAdding: .day, value: -(windowDays - 1), to: startOfToday)
+        {
+            func extend(_ index: inout DayIndex, _ source: CostHistoryStore.Source) -> Date? {
+                mergeOlderDays(olderHistory.sources?[source.rawValue], before: windowStart,
+                               into: &index, calendar: calendar)
+            }
+            var earliest: [Date?] = []
+            if includedClaude != nil { earliest.append(extend(&claudeDays, .claude)) }
+            if includedCodex != nil { earliest.append(extend(&codexDays, .codex)) }
+            if includedGrok != nil { earliest.append(extend(&grokDays, .grok)) }
+            if includedKiro != nil { earliest.append(extend(&kiroDays, .kiro)) }
+            if includedOMP != nil { earliest.append(extend(&ompDays, .omp)) }
+            if includedPi != nil { earliest.append(extend(&piDays, .pi)) }
+            if includedDevin != nil { earliest.append(extend(&devinDays, .devin)) }
+            for source in Array(extraDays.keys) {
+                guard var index = extraDays[source] else { continue }
+                earliest.append(extend(&index, source))
+                extraDays[source] = index
+            }
+            if let first = earliest.compactMap({ $0 }).min(),
+               let span = calendar.dateComponents([.day], from: first, to: startOfToday).day
+            {
+                windowDays = max(windowDays, span + 1)
+            }
         }
 
         var daily: [CombinedDailyUsage] = []
@@ -539,6 +571,33 @@ struct CombinedUsageReport: Equatable, Sendable {
     private struct DayIndex {
         var totals: [Date: (usd: Double, tokens: Int)] = [:]
         var models: [Date: [String: (usd: Double, tokens: Int)]] = [:]
+    }
+
+    /// Adds persisted days older than `cutoff` that carry usage, and returns
+    /// the earliest one added.
+    private static func mergeOlderDays(
+        _ days: [String: CostHistoryStore.Day]?,
+        before cutoff: Date,
+        into index: inout DayIndex,
+        calendar: Calendar
+    ) -> Date? {
+        var earliest: Date?
+        for (key, day) in days ?? [:] where day.usd > 0 || day.tokens > 0 {
+            guard let parsed = CostHistoryStore.parseDayKey(key, calendar: calendar) else { continue }
+            let date = calendar.startOfDay(for: parsed)
+            guard date < cutoff, index.totals[date] == nil else { continue }
+            index.totals[date] = (day.usd, day.tokens)
+            var byModel: [String: (usd: Double, tokens: Int)] = [:]
+            for model in day.models {
+                var m = byModel[model.name] ?? (0, 0)
+                m.usd += model.usd
+                m.tokens += model.tokens
+                byModel[model.name] = m
+            }
+            index.models[date] = byModel
+            earliest = min(earliest ?? date, date)
+        }
+        return earliest
     }
 
     private static func dayTotals(
@@ -1041,7 +1100,9 @@ struct AllUsageOverview: View {
                 includeOMP: authorizedSources.contains(.omp),
                 includePi: authorizedSources.contains(.pi),
                 includeDevin: authorizedSources.contains(.devin),
-                extraInclude: authorizedSources.intersection(extra.keys))
+                extraInclude: authorizedSources.intersection(extra.keys),
+                olderHistory: settings.costReportingPeriod == .allHistory
+                    ? CostHistoryStore.readCached() : nil)
             let rows = costRows(daily: report.daily)
 
             AllAgentsOverview(
@@ -1653,7 +1714,9 @@ struct CombinedChartCard: View {
 
     private var barChart: some View {
         GeometryReader { geo in
-            HStack(alignment: .bottom, spacing: windowDaily.count > 45 ? 1 : 2) {
+            // "All" can span the whole retained history: drop the gaps there so
+            // a few hundred bars still fit the chart width.
+            HStack(alignment: .bottom, spacing: windowDaily.count > 150 ? 0 : (windowDaily.count > 45 ? 1 : 2)) {
                 ForEach(windowDaily) { day in
                     let hasTokens = day.tokens > 0
                     let fraction = hasTokens ? CGFloat(Double(day.tokens) / Double(maxBarTokens)) : 0
