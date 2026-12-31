@@ -92,6 +92,21 @@ below the watermark is an accepted Phase 1 undercount"); at this scale it is not
 acceptable. The `cached`/`reasoning` parsing fixes from the same change do run on
 the streaming path and are unaffected.
 
+**Session segments are not duplicate copies.** Newer codex-cli (seen on
+0.180) continues a long session in another rollout file named
+`rollout-<time>-<session>_<segment>.jsonl`, and its `session_meta` repeats the
+session id. Upstream drops a second file with an already-seen session id, so
+every segment after the first was discarded. Under the bounded foreground pass
+(`maxScanWallClock = 0.5`) it also livelocked the pending episode: each pass
+re-parsed a large segment from byte 0, dropped it as a duplicate without a
+receipt, and found it unfinished again on the next pass, so the episode never
+finished and the current day stayed at zero.
+
+BirdNion keys the duplicate check on `codexDedupeKey(sessionId:path:)`, which
+appends the `_<segment>` filename suffix. A copy of the same file (same name,
+for example under `archived_sessions`) still maps to the same key and is still
+dropped. Segments count through `last_token_usage`, so no baseline is needed.
+
 ## Sync policy
 
 Cherry-pick individual upstream changes; do not overwrite the tree. Keep the

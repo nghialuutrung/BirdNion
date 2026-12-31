@@ -1106,6 +1106,21 @@ extension CostUsageScanner {
         cache.files.removeValue(forKey: path)
     }
 
+    /// Identity used to drop a second copy of a rollout. Newer codex-cli
+    /// continues a long session in `…-<session>_<segment>.jsonl`, repeating the
+    /// session id in `session_meta`; each segment holds new turns only, so the
+    /// segment suffix is part of the identity. A copy of the same file (same
+    /// name, e.g. under `archived_sessions`) still maps to the same key.
+    static func codexDedupeKey(sessionId: String, path: String) -> String {
+        var name = (path as NSString).lastPathComponent
+        for suffix in [".zst", ".jsonl"] where name.hasSuffix(suffix) {
+            name.removeLast(suffix.count)
+        }
+        guard let range = name.range(of: sessionId + "_", options: .backwards) else { return sessionId }
+        let segment = name[range.upperBound...]
+        return segment.isEmpty ? sessionId : sessionId + "_" + segment
+    }
+
     static func rememberScannedCodexFile(
         fileURL: URL,
         metadata: CodexFileMetadata,
@@ -1114,7 +1129,7 @@ extension CostUsageScanner {
         state: inout CodexScanState)
     {
         if let sessionId {
-            state.seenSessionIds.insert(sessionId)
+            state.seenSessionIds.insert(Self.codexDedupeKey(sessionId: sessionId, path: metadata.path))
             if state.sessionFilePaths[sessionId] == nil {
                 state.sessionFilePaths[sessionId] = metadata.path
             }
@@ -1295,7 +1310,9 @@ extension CostUsageScanner {
             return true
         }
         let sessionId = delta.sessionId ?? cached.sessionId
-        if let sessionId, state.seenSessionIds.contains(sessionId) {
+        if let sessionId,
+           state.seenSessionIds.contains(Self.codexDedupeKey(sessionId: sessionId, path: input.metadata.path))
+        {
             let projectConflict = cached.projectKey != nil
                 && delta.projectKey != nil
                 && cached.projectKey != delta.projectKey
@@ -1439,7 +1456,9 @@ extension CostUsageScanner {
             return
         }
         let sessionId = parsed.sessionId ?? input.cached?.sessionId
-        if let sessionId, state.seenSessionIds.contains(sessionId) {
+        if let sessionId,
+           state.seenSessionIds.contains(Self.codexDedupeKey(sessionId: sessionId, path: input.metadata.path))
+        {
             Self.reconcileDuplicateCodexProject(
                 sessionId: sessionId,
                 projectKey: parsed.projectKey,
