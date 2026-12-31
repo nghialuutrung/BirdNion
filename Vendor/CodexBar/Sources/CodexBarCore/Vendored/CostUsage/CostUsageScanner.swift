@@ -3924,7 +3924,7 @@ enum CostUsageScanner {
         cache.files[fileURL.path] = indexed
 
         if let sessionID = committed.sessionId, !sessionID.isEmpty {
-            state.seenSessionIds.insert(sessionID)
+            state.seenSessionIds.insert(Self.codexDedupeKey(sessionId: sessionID, path: fileURL.path))
             if state.sessionFilePaths[sessionID] == nil {
                 state.sessionFilePaths[sessionID] = fileURL.path
             }
@@ -3961,7 +3961,9 @@ enum CostUsageScanner {
         }
 
         let cached = cache.files[metadata.path]
-        if let cachedSessionId = cached?.sessionId, state.seenSessionIds.contains(cachedSessionId) {
+        if let cachedSessionId = cached?.sessionId,
+           state.seenSessionIds.contains(Self.codexDedupeKey(sessionId: cachedSessionId, path: metadata.path))
+        {
             Self.reconcileDuplicateCodexProject(
                 sessionId: cachedSessionId,
                 projectKey: cached?.projectKey,
@@ -4878,7 +4880,8 @@ enum CostUsageScanner {
                       Self.isWithinCodexRoots(fileURL: fileURL, roots: plan.roots)
                 else { continue }
                 if let sessionId = usage.sessionId, !sessionId.isEmpty {
-                    scanState.seenSessionIds.insert(sessionId)
+                    scanState.seenSessionIds.insert(
+                        Self.codexDedupeKey(sessionId: sessionId, path: fileURL.path))
                     if scanState.sessionFilePaths[sessionId] == nil {
                         scanState.sessionFilePaths[sessionId] = fileURL.path
                     }

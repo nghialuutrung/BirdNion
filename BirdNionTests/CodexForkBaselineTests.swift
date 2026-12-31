@@ -146,6 +146,49 @@ final class CodexForkBaselineTests: XCTestCase {
         XCTAssertEqual(forkDay?.totalTokens ?? -1, 55_000, accuracy: 1_000)
     }
 
+    /// Newer codex-cli continues a long session in another rollout file named
+    /// `<session>_<segment>.jsonl` whose `session_meta` repeats the session id.
+    /// Each segment holds new turns only, so every segment counts, while a copy
+    /// of the same file (same name under `archived_sessions`) still counts once.
+    func testSessionSegmentsCountOnceEachAndCopiesStillDedupe() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("birdnion-codex-segments-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let first = [
+            sessionMeta(id: "seg-root", timestamp: "2026-01-05T00:00:00.000Z"),
+            tokenCount(timestamp: "2026-01-05T00:01:00.000Z", totalTokens: 1_000, lastTokens: 1_000),
+            tokenCount(timestamp: "2026-01-05T00:02:00.000Z", totalTokens: 1_500, lastTokens: 500),
+        ]
+        try write(
+            tmp.appendingPathComponent("sessions/2026/01/05/rollout-2026-01-05T00-00-00-seg-root.jsonl"),
+            first)
+        try write(
+            tmp.appendingPathComponent("archived_sessions/rollout-2026-01-05T00-00-00-seg-root.jsonl"),
+            first)
+        try write(
+            tmp.appendingPathComponent(
+                "sessions/2026/01/10/rollout-2026-01-10T00-00-00-seg-root_seg-two.jsonl"),
+            [
+                sessionMeta(id: "seg-root", timestamp: "2026-01-10T00:00:00.000Z"),
+                tokenCount(timestamp: "2026-01-10T00:01:00.000Z", totalTokens: 1_600, lastTokens: 100),
+                tokenCount(timestamp: "2026-01-10T00:02:00.000Z", totalTokens: 1_900, lastTokens: 300),
+            ])
+
+        let cacheRoot = tmp.appendingPathComponent("cache")
+        seedFreshModelsDevPricingCache(at: cacheRoot)
+        let snapshot = try await CostUsageFetcher(cacheRoot: cacheRoot).loadTokenSnapshot(
+            provider: .codex,
+            now: DateComponents(calendar: .init(identifier: .gregorian),
+                                timeZone: TimeZone(identifier: "UTC"),
+                                year: 2026, month: 1, day: 20).date!,
+            forceRefresh: true,
+            codexHomePath: tmp.path,
+            historyDays: 30)
+
+        XCTAssertEqual(snapshot.daily.first { $0.date == "2026-01-05" }?.totalTokens, 1_500)
+        XCTAssertEqual(snapshot.daily.first { $0.date == "2026-01-10" }?.totalTokens, 400)
+    }
+
     /// The filename fast-path must never filter out a real parent: a session
     /// file whose name does not follow the `rollout-*` convention is still
     /// opened and classified by content.
